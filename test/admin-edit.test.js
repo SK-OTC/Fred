@@ -255,3 +255,99 @@ test('editor script: allowed by its hash, contains the tested converter as-is, a
   assert.match(EDITOR_SCRIPT, /parseFromString\('<div id="p">' \+ j\.html \+ '<\/div>', 'text\/html'\)/, 'the proposal is parsed by DOMParser, which never runs scripts');
   assert.match(EDITOR_SCRIPT, /getData\('text\/plain'\)/, 'pasting takes plain text only');
 });
+
+
+// ---------- the meeting's topic (the notes' first line) is the page heading, editable on /admin ----------
+
+test('splitTitle: the first plain line is the topic when notes follow it; older summaries and odd shapes have none', async () => {
+  const { splitTitle, FALLBACK_TITLE } = await import('../src/share-page.js');
+  assert.deepEqual(splitTitle(SUMMARY), { title: 'Planning', body: SUMMARY.slice('Planning\n\n'.length), titleLine: 0, bodyStart: 2 });
+  assert.equal(splitTitle('\n\nPlanning\n**Tasks**\n- a').title, 'Planning', 'blank lines before it, and a heading right after it');
+  assert.equal(splitTitle('Planning\n\nWe agreed the budget.').title, 'Planning', 'a title typed on /admin above notes that start with a paragraph');
+  for (const text of [
+    '**Summary**\n- a', // before 2026-11-23 the notes started with a heading
+    'Planning', // one line is the whole summary
+    'We agreed the budget\n- a point', // a paragraph that runs on
+    '- a point\n\n**Tasks**',
+    '> a quote\n\n**Tasks**',
+    '-# small\n\n**Tasks**',
+    'Summary written by Gemma\n\n**Tasks**',
+    `${'x'.repeat(151)}\n\n**Tasks**`,
+    '',
+  ]) {
+    const s = splitTitle(text);
+    assert.deepEqual([s.title, s.body], [null, text], JSON.stringify(text).slice(0, 40));
+  }
+  assert.equal(FALLBACK_TITLE, 'Meeting summary');
+});
+
+test('reader page: the topic is the heading and the tab title, and is not repeated in the notes; no topic -> "Meeting summary"', async () => {
+  const t = setup();
+  try {
+    const admin = await t.store();
+    const html = await (await t.send(admin.replace(/\/admin$/, ''))).text();
+    assert.match(html, /<title>Planning<\/title>/);
+    assert.match(html, /<h1>Planning<\/h1><div class="chips">/);
+    assert.doesNotMatch(html, /<p>Planning<\/p>/, 'not also drawn as a paragraph');
+    assert.doesNotMatch(html, /Meeting summary/);
+
+    // an edit without a topic line falls back to the generic heading
+    await t.post(admin, { autosave: '1', version: '0', summary: '**Tasks**\n- Lena: one thing' });
+    const plain = await (await t.send(admin.replace(/\/admin$/, ''))).text();
+    assert.match(plain, /<title>Meeting summary<\/title>/);
+    assert.match(plain, /<h1>Meeting summary<\/h1>/);
+  } finally {
+    t.restore();
+  }
+});
+
+test('/admin: the topic is an editable heading of its own; the notes start after it; the text box still holds the whole text', async () => {
+  const t = setup();
+  try {
+    const admin = await t.store();
+    const html = await (await t.send(admin)).text();
+    assert.match(html, /<h1 id="title" class="title" data-placeholder="Meeting summary">Planning<\/h1><div class="chips">/);
+    assert.match(html, /<div id="notes" class="notes" data-version="0"><h2><span class="hash" aria-hidden="true">#<\/span>Tasks<\/h2>/, 'the notes begin with the first section');
+    assert.match(html, /<textarea id="summary" name="summary"[^>]*>\nPlanning\n\n\*\*Tasks\*\*/, 'without JavaScript the topic is the first line of the text box');
+    // the editor saves "topic, blank line, notes": the reader page then shows the new topic
+    await t.post(admin, { autosave: '1', version: '0', summary: SUMMARY.replace('Planning', 'Budget <planning> & review') });
+    const page = await (await t.send(admin.replace(/\/admin$/, ''))).text();
+    assert.match(page, /<h1>Budget &lt;planning&gt; &amp; review<\/h1>/, 'escaped');
+    assert.match(page, /<title>Budget &lt;planning&gt; &amp; review<\/title>/);
+    const again = await (await t.send(admin)).text();
+    assert.match(again, /<h1 id="title" class="title" data-placeholder="Meeting summary">Budget &lt;planning&gt; &amp; review<\/h1>/);
+  } finally {
+    t.restore();
+  }
+});
+
+test('AI edit: a changed topic comes back apart from the notes, flagged, and the notes keep their own change marks', async () => {
+  const t = setup({ reply: '{"replacements":[{"find":"Planning","replace":"Budget planning"},{"find":"Aliyah","replace":"Alisha"}]}' });
+  try {
+    const admin = await t.store();
+    const j = await (await t.post(admin, { ai: 'Rename the meeting and fix Aliyah', summary: SUMMARY })).json();
+    assert.equal(j.ok, true);
+    assert.equal(j.title, 'Budget planning');
+    assert.equal(j.titleChanged, true);
+    assert.equal(j.changed, 2, 'the count still covers the topic');
+    assert.doesNotMatch(j.html, /Budget planning/, 'the topic is not drawn inside the notes');
+    assert.match(j.html, /^<h2><span class="hash"/, 'the notes start at their first section');
+    assert.match(j.html, /<li class="d0 chg">Lena: contact Alisha about FFprobe/, 'the change mark moved with the notes');
+    assert.equal((j.html.match(/chg/g) ?? []).length, 1);
+
+    const same = await (await t.post(admin, { ai: 'Fix Aliyah', summary: SUMMARY })).json();
+    assert.deepEqual([same.title, same.titleChanged], ['Budget planning', true], 'the fake model renames again');
+  } finally {
+    t.restore();
+  }
+});
+
+test('editor script: the topic is saved as the first line, kept on one line, and shown during an AI proposal', () => {
+  assert.match(EDITOR_SCRIPT, /var titleEl = document\.getElementById\('title'\);/);
+  assert.match(EDITOR_SCRIPT, /return t \? t \+ \(b \? '\\n\\n' \+ b : ''\) : b;/, 'topic, blank line, notes');
+  assert.ok(!/domToText\(notes\) !== lastSaved/.test(EDITOR_SCRIPT), 'every save check includes the topic');
+  assert.match(EDITOR_SCRIPT, /titleEl\.addEventListener\('input', schedule\);/);
+  assert.match(EDITOR_SCRIPT, /if \(e\.key === 'Enter' && !e\.isComposing\) \{ e\.preventDefault\(\); notes\.focus\(\); \}/, 'Enter does not make a second heading');
+  assert.match(EDITOR_SCRIPT, /titleEl\.textContent = String\(j\.title \|\| ''\);/, 'the proposed topic is set as text, never as HTML');
+  assert.match(EDITOR_SCRIPT, /if \(!kept\) titleEl\.textContent = titleBefore;/, 'Discard puts the topic back');
+});

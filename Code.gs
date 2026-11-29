@@ -47,6 +47,8 @@ function doPost(e) {
     if (req.action === 'create') return json_(createEvent_(calendarId, req));
     if (req.action === 'update') return json_(updateEvent_(calendarId, req));
     if (req.action === 'cancel') return json_(cancelEvent_(calendarId, req));
+    if (req.action === 'move_instance') return json_(moveInstance_(calendarId, req));
+    if (req.action === 'cancel_instance') return json_(cancelInstance_(calendarId, req));
     return json_({ ok: false, error: 'unknown action' });
   } catch (err) {
     return json_({ ok: false, error: String((err && err.message) || err).slice(0, 300) });
@@ -103,6 +105,53 @@ function updateEvent_(calendarId, req) {
   return result_(ev, false);
 }
 
+// Moves ONE occurrence of a repeating event (the one that originally started at req.originalStartSec); the series is not changed.
+function moveInstance_(calendarId, req) {
+  var original = Number(req.originalStartSec);
+  var startSec = Number(req.startSec);
+  var durationMin = Number(req.durationMin);
+  if (!isFinite(original) || original <= 0 || !isFinite(startSec) || startSec <= 0) throw new Error('start times must be unix seconds');
+  if (!isFinite(durationMin) || durationMin < 5 || durationMin > 1440) throw new Error('durationMin must be 5-1440');
+  var tz = String(req.timezone || '');
+  try {
+    Utilities.formatDate(new Date(), tz, 'z');
+  } catch (e) {
+    throw new Error('unknown timezone: ' + tz);
+  }
+  var iso = new Date(original * 1000).toISOString().replace('.000Z', 'Z');
+  var list = Calendar.Events.instances(calendarId, req.eventId, { originalStart: iso, maxResults: 1 });
+  var inst = (list.items || [])[0];
+  var at = inst && inst.originalStartTime ? new Date(inst.originalStartTime.dateTime).getTime() : NaN;
+  if (!inst || at !== original * 1000) {
+    return { ok: false, error: 'that meeting was not found in the series (it may have been deleted or moved in Google Calendar)' };
+  }
+  if (inst.status === 'cancelled') return { ok: false, error: 'that meeting was deleted in Google Calendar' };
+  var patch = {
+    start: { dateTime: new Date(startSec * 1000).toISOString(), timeZone: tz },
+    end: { dateTime: new Date((startSec + durationMin * 60) * 1000).toISOString(), timeZone: tz }
+  };
+  var ev = Calendar.Events.patch(patch, calendarId, inst.id, { sendUpdates: req.sendInvites === false ? 'none' : 'all' });
+  return { ok: true, eventId: req.eventId, instanceId: ev.id, moved: true };
+}
+
+// Cancels ONE occurrence of a repeating event (the one that originally started at req.originalStartSec) by setting its status to
+// "cancelled", Google's documented way; the series is not changed.
+function cancelInstance_(calendarId, req) {
+  var original = Number(req.originalStartSec);
+  if (!isFinite(original) || original <= 0) throw new Error('start times must be unix seconds');
+  var iso = new Date(original * 1000).toISOString().replace('.000Z', 'Z');
+  var list = Calendar.Events.instances(calendarId, req.eventId, { originalStart: iso, maxResults: 1, showDeleted: true });
+  var inst = (list.items || [])[0];
+  var at = inst && inst.originalStartTime ? new Date(inst.originalStartTime.dateTime).getTime() : NaN;
+  if (!inst || at !== original * 1000) {
+    return { ok: false, error: 'that meeting was not found in the series (it may have been deleted or moved in Google Calendar)' };
+  }
+  if (inst.status !== 'cancelled') {
+    Calendar.Events.patch({ status: 'cancelled' }, calendarId, inst.id, { sendUpdates: req.sendInvites === false ? 'none' : 'all' });
+  }
+  return { ok: true, eventId: req.eventId, instanceId: inst.id, cancelled: true };
+}
+
 function cancelEvent_(calendarId, req) {
   try {
     Calendar.Events.remove(calendarId, req.eventId, { sendUpdates: req.sendInvites === false ? 'none' : 'all' });
@@ -150,7 +199,15 @@ function buildResource_(req, isCreate) {
     guestsCanModify: false,
     guestsCanInviteOthers: false
   };
-  if (req.repeat === 'weekly') resource.recurrence = ['RRULE:FREQ=WEEKLY'];
+  // The Worker sends the exact rule (daily, weekdays or weekly; since 2026-11-29). Only the shapes it makes are accepted.
+  if (req.rrule) {
+    if (!/^RRULE:FREQ=(?:DAILY|WEEKLY(?:;BYDAY=(?:SU|MO|TU|WE|TH|FR|SA)(?:,(?:SU|MO|TU|WE|TH|FR|SA)){0,6})?)$/.test(String(req.rrule))) {
+      throw new Error('unsupported recurrence rule');
+    }
+    resource.recurrence = [String(req.rrule)];
+  } else if (req.repeat === 'weekly') {
+    resource.recurrence = ['RRULE:FREQ=WEEKLY'];
+  }
   if (isCreate) {
     resource.id = req.eventId;
     if (req.meet !== false) {
@@ -187,7 +244,9 @@ function result_(ev, created) {
       if (!meet && p.entryPointType === 'video') meet = p.uri;
     });
   }
-  return { ok: true, eventId: ev.id, meetLink: meet, htmlLink: ev.htmlLink || '', created: created };
+  // recurrence: the rule Google saved, so the Worker can tell this script handles daily and weekdays (an older copy does not).
+  var rule = (ev.recurrence || []).filter(function (r) { return /^RRULE:/.test(r); })[0] || '';
+  return { ok: true, eventId: ev.id, meetLink: meet, htmlLink: ev.htmlLink || '', created: created, recurrence: rule };
 }
 
 function emailSet_(list) {

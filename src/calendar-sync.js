@@ -12,6 +12,7 @@
 //    to the organizer when a private follow-up is still possible.
 import { withCheckedMeetLink } from './bridge.js';
 import { bridgeTimeZone } from './time.js';
+import { rruleFor } from './repeat.js';
 import { getConnection } from './calendar-connections.js';
 import { addToCalendarLink, channelNotice, disconnectAndNotify, guestLinkMessage, staleEventMessage } from './calendar-failure.js';
 import {
@@ -43,16 +44,46 @@ export function chooseAction(m) {
   return null; // done
 }
 
+/**
+ * An Apps Script (Code.gs) deployed before 2026-11-29 ignores `rrule` and only repeats 'weekly' meetings, so it saves a daily or
+ * weekdays meeting as a single event. The current Code.gs answers with the rule it saved (`recurrence`); when that is missing or
+ * different for one of the new repeats, the meeting keeps this error (shown in /upcoming-meetings) instead of looking synced.
+ * The direct Google sign-in (OAuth) path always sends the rule itself.
+ */
+export function staleScriptRepeat(m, res) {
+  if (providerOf(m) === 'oauth' || (m.repeat !== 'daily' && m.repeat !== 'weekdays')) return null;
+  if (res.recurrence === rruleFor(m.repeat, m.start_at, m.timezone)) return null;
+  return 'the Google event was saved as a single event, not a repeating one: your Apps Script (Code.gs) is older than the daily and weekdays repeats. Paste the new Code.gs into your Apps Script project, deploy a new version, then change this meeting again (for example its time) to update the event.';
+}
+
 function buildPayload(m, action, guests) {
   const payload = { action, eventId: m.gcal_event_id };
   if (action === 'cancel') return { ...payload, sendInvites: true };
+  if (action === 'cancel_instance') {
+    // One occurrence of the Google series (the one that was at originalStartSec) is cancelled. The series is not changed.
+    return { ...payload, originalStartSec: m.gcal_skip_start_at, sendInvites: true };
+  }
+  if (action === 'move_instance') {
+    // One occurrence of the Google series: the one that was at originalStartSec moves to startSec. The series is not changed.
+    return {
+      ...payload,
+      originalStartSec: m.regular_start_at,
+      startSec: m.start_at,
+      durationMin: m.duration_min,
+      timezone: bridgeTimeZone(m.timezone),
+      sendInvites: true,
+    };
+  }
   return {
     ...payload,
     title: m.name,
-    startSec: m.start_at,
+    startSec: m.regular_start_at ?? m.start_at, // the series' own time: a next meeting moved on its own is a separate action
     durationMin: m.duration_min,
     timezone: bridgeTimeZone(m.timezone),
     repeat: m.repeat,
+    // The exact recurrence rule (src/repeat.js), so the Google side never has to know the repeat names. Code.gs before 2026-11-29
+    // reads only `repeat` and knows only 'weekly' (see staleScriptRepeat).
+    rrule: rruleFor(m.repeat, m.start_at, m.timezone),
     location: m.location ?? '',
     description: `Discord: https://discord.com/channels/${m.guild_id}/${m.channel_id}`,
     guests,
@@ -60,6 +91,15 @@ function buildPayload(m, action, guests) {
     sendInvites: true,
   };
 }
+
+const OLD_SCRIPT_MOVE =
+  'your Apps Script (Code.gs) is older than "move only the next meeting", so Google Calendar still shows that meeting at its usual time. Paste the new Code.gs into your Apps Script project, deploy a new version, then move the meeting again.';
+
+const OLD_SCRIPT_SKIP =
+  'your Apps Script (Code.gs) is older than "cancel only the next meeting", so Google Calendar still shows that meeting. Delete that one occurrence in Google Calendar yourself, or paste the new Code.gs into your Apps Script project and deploy a new version for next time.';
+
+const clearInstanceMove = (db, id) => db.prepare('UPDATE meetings SET gcal_instance_move = 0 WHERE id = ?').bind(id).run();
+const clearSkip = (db, id) => db.prepare('UPDATE meetings SET gcal_skip_start_at = NULL WHERE id = ?').bind(id).run();
 
 /** The interaction token saved with the meeting, if it can still be used for a private message. */
 function validFollowup(m, nowSec) {
@@ -82,6 +122,12 @@ async function tellOrganizer({ db, discord, nowSec }, m, content) {
 
 async function giveUp(ctx, m, action, error, version, summary) {
   const { db, discord } = ctx;
+  // A move that failed for good is dropped, so a later change of the meeting is not mistaken for it (moving it again retries).
+  if (action === 'move_instance') await clearInstanceMove(db, m.id);
+  if (action === 'move_instance' && /unknown action/.test(String(error))) error = OLD_SCRIPT_MOVE;
+  // A skip that failed for good is dropped too: Discord has already moved on to the meeting after it (the note says so).
+  if (action === 'cancel_instance') await clearSkip(db, m.id);
+  if (action === 'cancel_instance' && /unknown action/.test(String(error))) error = OLD_SCRIPT_SKIP;
   await finishSync(db, m.id, version, { error });
   bump(summary, 'failed');
   const told = await tellOrganizer(ctx, m, calendarFailureNote(m, { action, error, attempts: m.gcal_attempts + 1 }));
@@ -173,7 +219,13 @@ async function accountEmail(db, m) {
 async function processMeeting(ctx, m, summary) {
   const { db, bridge, google } = ctx;
   const version = m.gcal_version;
-  const action = chooseAction(m);
+  const base = chooseAction(m);
+  // A next meeting skipped (/cancel-meeting apply_to:next) or moved on its own (/update-meeting apply_to:next) on an event that
+  // exists: cancel or move that one Google occurrence. Both cannot wait at once (the commands refuse while one is on its way).
+  const action =
+    base === 'update' && m.gcal_skip_start_at ? 'cancel_instance'
+    : base === 'update' && m.gcal_instance_move && m.regular_start_at ? 'move_instance'
+    : base;
   if (!action) {
     // Cancelled with no event, or the meeting is over. If its event was never created, say so instead of clearing silently.
     const neverCreated = m.status === 'done' && m.gcal_event_id && !m.gcal_created;
@@ -183,7 +235,7 @@ async function processMeeting(ctx, m, summary) {
     return bump(summary, 'cleared');
   }
 
-  const guests = action !== 'cancel' && m.guest_team_key ? await listGuests(db, m.guild_id, m.guest_team_key) : [];
+  const guests = action !== 'cancel' && action !== 'cancel_instance' && m.guest_team_key ? await listGuests(db, m.guild_id, m.guest_team_key) : [];
   let raw;
   if (providerOf(m) === 'oauth') {
     // The organiser's own Google sign-in, used only for the server the meeting is in (a connection from another server is refused).
@@ -218,7 +270,17 @@ async function processMeeting(ctx, m, summary) {
       await finishSync(db, m.id, version);
       return bump(summary, 'cancelled');
     }
-    await finishSync(db, m.id, version, { created: true, meetLink: m.gcal_meet !== 0 ? res.meetLink : null });
+    if (action === 'cancel_instance') {
+      await clearSkip(db, m.id);
+      await finishSync(db, m.id, version);
+      return bump(summary, 'skipped');
+    }
+    if (action === 'move_instance') {
+      await clearInstanceMove(db, m.id);
+      await finishSync(db, m.id, version);
+      return bump(summary, 'moved');
+    }
+    await finishSync(db, m.id, version, { created: true, meetLink: m.gcal_meet !== 0 ? res.meetLink : null, error: staleScriptRepeat(m, res) });
     bump(summary, action === 'create' ? 'created' : 'updated');
     if (action === 'create') {
       // The event already existed (a retry after a lost answer): send one more update so it converges.

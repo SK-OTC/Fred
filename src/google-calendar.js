@@ -13,6 +13,8 @@
 //  - Never logs. No token ever appears in a returned message; Google's own error text is cut short and only ever shown privately.
 import { getAccessToken } from './calendar-access.js';
 
+const RRULE_RE = /^RRULE:FREQ=(?:DAILY|WEEKLY(?:;BYDAY=(?:SU|MO|TU|WE|TH|FR|SA)(?:,(?:SU|MO|TU|WE|TH|FR|SA)){0,6})?)$/;
+
 const EVENTS = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_GUESTS = 100; // the same cap as a guest team
@@ -62,7 +64,13 @@ export function buildEventResource(p, { isCreate }) {
     guestsCanInviteOthers: false,
     extendedProperties: { private: { meetingId: String(p.meetingId ?? '') } },
   };
-  if (p.repeat === 'weekly') resource.recurrence = ['RRULE:FREQ=WEEKLY'];
+  // The rule comes from the Worker (src/repeat.js); only the shapes it makes are accepted. Older callers send only `repeat`.
+  if (p.rrule !== undefined && p.rrule !== null) {
+    if (!RRULE_RE.test(String(p.rrule))) throw new InvalidEvent('unsupported recurrence rule');
+    resource.recurrence = [String(p.rrule)];
+  } else if (p.repeat === 'weekly') {
+    resource.recurrence = ['RRULE:FREQ=WEEKLY'];
+  }
   if (isCreate) {
     resource.id = p.eventId;
     if (p.meet !== false) {
@@ -147,6 +155,8 @@ export function createGoogleCalendarClient({ db, config, fetchImpl, sleep = defa
     const query = new URLSearchParams(params).toString();
     return `${EVENTS}/${encodeURIComponent(id)}${query ? `?${query}` : ''}`;
   };
+  // The occurrences of ONE of the bot's own repeating events (by its id), never a search of the calendar.
+  const instancesUrl = (id, params) => `${EVENTS}/${encodeURIComponent(id)}/instances?${new URLSearchParams(params)}`;
   const sendUpdates = (p) => (p.sendInvites === false ? 'none' : 'all');
 
   async function waitForMeet(token, ev, wantMeet) {
@@ -195,6 +205,63 @@ export function createGoogleCalendarClient({ db, config, fetchImpl, sleep = defa
     return eventResult(r.json, false);
   }
 
+  /**
+   * Moves ONE occurrence of a repeating event: the instance that originally started at p.originalStartSec gets the new start and
+   * end. Google gives each occurrence its own id (events.instances); the series itself is not changed. Its guests get Google's
+   * update email for that occurrence (sendUpdates).
+   */
+  async function moveInstance(token, p) {
+    const original = Number(p.originalStartSec);
+    const startSec = Number(p.startSec);
+    const durationMin = Number(p.durationMin);
+    if (!Number.isFinite(original) || original <= 0 || !Number.isFinite(startSec) || startSec <= 0) throw new InvalidEvent('start times must be unix seconds');
+    if (!Number.isFinite(durationMin) || durationMin < 5 || durationMin > 1440) throw new InvalidEvent('durationMin must be 5-1440');
+    const timeZone = String(p.timezone ?? '');
+    try {
+      new Intl.DateTimeFormat('en', { timeZone });
+    } catch {
+      throw new InvalidEvent(`unknown time zone: ${timeZone.slice(0, 40)}`);
+    }
+    const iso = (sec) => new Date(sec * 1000).toISOString().replace('.000Z', 'Z');
+    const list = await request('GET', instancesUrl(p.eventId, { originalStart: iso(original), maxResults: '1' }), token);
+    if (!list.ok) return failure(list);
+    const inst = (list.json?.items ?? [])[0];
+    const at = Date.parse(inst?.originalStartTime?.dateTime ?? '');
+    if (!inst || at !== original * 1000) {
+      return { ok: false, retryable: false, error: 'Google Calendar: that meeting was not found in the series (it may have been deleted or moved in Google Calendar).' };
+    }
+    if (inst.status === 'cancelled') return { ok: false, retryable: false, error: 'Google Calendar: that meeting was deleted in Google Calendar.' };
+    const body = {
+      start: { dateTime: new Date(startSec * 1000).toISOString(), timeZone },
+      end: { dateTime: new Date((startSec + durationMin * 60) * 1000).toISOString(), timeZone },
+    };
+    const r = await request('PATCH', eventUrl(inst.id, { sendUpdates: sendUpdates(p) }), token, body);
+    if (!r.ok) return failure(r);
+    return { ok: true, eventId: p.eventId, instanceId: r.json?.id ?? inst.id, moved: true };
+  }
+
+  /**
+   * Cancels ONE occurrence of a repeating event: the instance that originally started at p.originalStartSec. Google's documented
+   * way is to set that instance's status to "cancelled" (the Recurring events guide); the series itself is not changed. Its guests
+   * get Google's cancellation email for that occurrence. showDeleted lets a retry after a lost answer see it is already cancelled.
+   */
+  async function cancelInstance(token, p) {
+    const original = Number(p.originalStartSec);
+    if (!Number.isFinite(original) || original <= 0) throw new InvalidEvent('start times must be unix seconds');
+    const iso = (sec) => new Date(sec * 1000).toISOString().replace('.000Z', 'Z');
+    const list = await request('GET', instancesUrl(p.eventId, { originalStart: iso(original), maxResults: '1', showDeleted: 'true' }), token);
+    if (!list.ok) return failure(list);
+    const inst = (list.json?.items ?? [])[0];
+    const at = Date.parse(inst?.originalStartTime?.dateTime ?? '');
+    if (!inst || at !== original * 1000) {
+      return { ok: false, retryable: false, error: 'Google Calendar: that meeting was not found in the series (it may have been deleted or moved in Google Calendar).' };
+    }
+    if (inst.status === 'cancelled') return { ok: true, eventId: p.eventId, instanceId: inst.id, cancelled: true }; // already done
+    const r = await request('PATCH', eventUrl(inst.id, { sendUpdates: sendUpdates(p) }), token, { status: 'cancelled' });
+    if (!r.ok) return failure(r);
+    return { ok: true, eventId: p.eventId, instanceId: inst.id, cancelled: true };
+  }
+
   async function cancel(token, p) {
     const r = await request('DELETE', eventUrl(p.eventId, { sendUpdates: sendUpdates(p) }), token);
     if (r.ok || r.status === 404 || r.status === 410) return { ok: true, eventId: p.eventId, cancelled: true }; // already gone is fine
@@ -203,7 +270,7 @@ export function createGoogleCalendarClient({ db, config, fetchImpl, sleep = defa
 
   /**
    * @param who      { ownerId, teamId, nowSec }: whose Google account, for which server (a connection is used only for its own server)
-   * @param payload  what calendar-sync's buildPayload makes (action: 'create' | 'update' | 'cancel')
+   * @param payload  what calendar-sync's buildPayload makes (action: 'create' | 'update' | 'cancel' | 'move_instance' | 'cancel_instance')
    */
   async function call({ ownerId, teamId, nowSec }, payload) {
     const tok = await getAccessToken({ db, config, discordUserId: ownerId, teamId, nowSec, fetchImpl, sleep });
@@ -212,6 +279,8 @@ export function createGoogleCalendarClient({ db, config, fetchImpl, sleep = defa
       if (payload.action === 'create') return await create(tok.accessToken, payload);
       if (payload.action === 'update') return await update(tok.accessToken, payload);
       if (payload.action === 'cancel') return await cancel(tok.accessToken, payload);
+      if (payload.action === 'move_instance') return await moveInstance(tok.accessToken, payload);
+      if (payload.action === 'cancel_instance') return await cancelInstance(tok.accessToken, payload);
       return { ok: false, retryable: false, error: 'Google Calendar: unknown action' };
     } catch (e) {
       if (e instanceof InvalidEvent) return { ok: false, retryable: false, error: `Google Calendar: ${e.message}` };

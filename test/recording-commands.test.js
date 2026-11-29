@@ -20,15 +20,15 @@ function fakeRecorder(result = { ok: true }) {
   return { calls, async dispatch(inputs) { calls.push(inputs); return result; } };
 }
 
-function setup({ recorder = fakeRecorder(), voice = { [ALICE]: VC1 }, withDefer = false } = {}) {
+// What Discord says about each channel. There is no allowlist: any voice channel the bot can see may be recorded.
+const CHANNELS = {
+  [VC1]: { type: 2, guildId: GUILD, name: 'Standup' },
+  [VC2]: { type: 2, guildId: GUILD, name: 'Design' },
+};
+
+function setup({ recorder = fakeRecorder(), voice = { [ALICE]: VC1 }, withDefer = false, channels = CHANNELS } = {}) {
   const db = createTestDb();
-  // /start-recording only records voice channels an admin has allowed with /recording voice-channel
-  for (const vc of [VC1, VC2]) {
-    db.sql(
-      `INSERT INTO recording_setups (voice_channel_id, guild_id, name, created_by, created_at, updated_at) VALUES ('${vc}', '${GUILD}', 'Team', 'admin', ${NOW}, ${NOW})`,
-    );
-  }
-  const discord = createFakeDiscord([], { voice });
+  const discord = createFakeDiscord([], { voice, channels });
   const deferred = [];
   let now = NOW;
   const run = (interaction) =>
@@ -364,4 +364,34 @@ test('getVoiceChannelOf: in a channel, in none (404), and errors', async () => {
 test('worker: without GITHUB_DISPATCH_TOKEN the commands exist but say recording is not set up', async () => {
   const t = setup({ recorder: createRecorderDispatcher({ token: '', repo: 'SK-OTC/VC-bot' }) });
   assert.match((await t.run(slash('start-recording'))).data.content, /not set up/);
+});
+
+// ---------- no allowlist: Discord decides ----------
+
+test('start: any voice channel the bot can see is recorded, with nothing set up first', async () => {
+  const t = setup();
+  assert.equal(t.db.sql('SELECT COUNT(*) AS n FROM recording_setups')[0].n, 0, 'nothing was allowed beforehand');
+  const r = await t.run(slash('start-recording', { channel: VC2 }));
+  assert.doesNotMatch(r.data.content, /not set up for recording|voice-channel/);
+  assert.equal(sessions(t.db)[0].voice_channel_id, VC2);
+  assert.equal(t.recorder.calls.length, 1);
+});
+
+test('start: refused when the bot cannot see the channel, it is in another server, or it is not a voice channel', async () => {
+  const HIDDEN = '666666666666666666';
+  const STAGE = '777777777777777777';
+  const OTHER = '888888888888888888';
+  const channels = { ...CHANNELS, [STAGE]: { type: 13, guildId: GUILD, name: 'Stage' }, [OTHER]: { type: 2, guildId: '333333333333333333', name: 'Elsewhere' } };
+  for (const [channel, pattern] of [
+    [HIDDEN, /I can't see <#666666666666666666>\. To let me record there, give the bot \*\*View Channel\*\* and \*\*Connect\*\*/],
+    [OTHER, /is not in this server/],
+    [STAGE, /is not a voice channel/],
+  ]) {
+    const t = setup({ channels });
+    const r = await t.run(slash('start-recording', { channel }));
+    assert.ok(isPrivate(r));
+    assert.match(r.data.content, pattern, channel);
+    assert.equal(sessions(t.db).length, 0, 'no session');
+    assert.equal(t.recorder.calls.length, 0, 'no job');
+  }
 });

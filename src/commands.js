@@ -46,6 +46,7 @@ import {
   formatRoles,
   presetText,
   publicNoticeText,
+  skipText,
 } from './messages.js';
 import { DEFAULT_DURATION_MIN, parseDuration, parseReminder } from './duration.js';
 import { canManageOwner, fail, optionMap, reply } from './replies.js';
@@ -55,6 +56,7 @@ import { ONLY_DISCORD_LOCATION, cmdRecording, planRecordingSetup } from './named
 import { getNamedSetup, isDefaultChoice, searchNamedSetupNames } from './named-setups.js';
 import { parseChannelLink } from './voice-link.js';
 import { plainName } from './messages.js';
+import { WEEKEND_START, isWeekendLocal, nextOccurrence, repeatLabel } from './repeat.js';
 
 const MIN_LEAD_SEC = 60; // a meeting must start at least a minute from now
 const MAX_NAME = 80;
@@ -210,6 +212,8 @@ async function createMeeting(ctx, o, { notes = [], typedRecordingSetup = o.recor
 
   const start = buildStart({ dateInput: o.date, timeInput: o.time, tz: tzRes.tz, nowSec });
   if (!start.ok) return fail(start.message);
+  // Google would still hold the weekend start as the series' first event, so a weekdays series must start on a weekday.
+  if ((o.repeat ?? 'none') === 'weekdays' && isWeekendLocal(start.startAt, tzRes.tz)) return fail(WEEKEND_START);
 
   if (await findActiveMeetingByName(db, guildId, name)) {
     return fail(`There's already a meeting called **${name}**. Use \`/update-meeting\` to change it, or pick another name.`);
@@ -308,15 +312,56 @@ async function cmdUpdate(ctx, o) {
     changes.name_key = nameKey(newName);
   }
 
+  // ---- which meetings a new date or time applies to (apply_to) ----
+  // all (default): the series moves, and a next meeting moved on its own goes back to the series' pattern at the new time.
+  // next: only the next meeting moves; the ones after it keep their usual time (regular_start_at keeps the time it replaces).
+  // A one-off meeting has no series, so apply_to makes no difference to it.
+  const moving = o.date !== undefined || o.time !== undefined;
+  const repeating = Boolean(meeting.repeat) && meeting.repeat !== 'none';
+  const nextOnly = o.apply_to === 'next' && repeating;
+  const regular = meeting.regular_start_at ?? meeting.start_at; // the series' own time for the next meeting
+  const synced = Boolean(meeting.gcal_owner_id && meeting.gcal_event_id);
+  if (o.apply_to === 'next' && !moving) return fail('`apply_to:next` moves only the next meeting, so give it a new `date` or `time`.');
+  if (nextOnly) {
+    const others = ['new_name', 'channel', 'location', 'reminder', 'timezone', 'repeat', 'duration', 'team', 'calendar', 'meet', 'recording_setup', ...PING_OPTION_NAMES].filter((k) => o[k] !== undefined);
+    if (others.length) {
+      return fail(
+        `\`apply_to:next\` only moves the next meeting's date or time. Change ${others.map((k) => `\`${k}\``).join(', ')} with a separate \`/update-meeting\` (that applies to every meeting).`,
+      );
+    }
+    if (synced && !meeting.gcal_created) {
+      return fail("This meeting's Google Calendar event has not been created yet (see `/upcoming-meetings`), so for now only the whole series can be moved. Leave out `apply_to`.");
+    }
+  }
+  // Two Google changes waiting at once could be sent in the wrong order (or one lost), so a move of the next meeting waits for any
+  // change still on its way to Google, and any change waits for a move (or a skip, /cancel-meeting apply_to:next) still on its way.
+  if (synced && meeting.gcal_dirty && (nextOnly || meeting.gcal_instance_move || meeting.gcal_skip_start_at)) {
+    return fail('The last change to this meeting is still being sent to Google Calendar. Try again in a minute.');
+  }
+
   let ambiguous = false;
   if (o.date !== undefined || o.time !== undefined || o.timezone !== undefined) {
     const tzRes = await resolveTimezone(db, userId, o.timezone, meeting.timezone);
     if (!tzRes.ok) return fail(tzRes.message);
     changes.timezone = tzRes.tz;
-    if (o.date !== undefined || o.time !== undefined) {
-      const current = localParts(meeting.start_at * 1000, tzRes.tz);
+    if (moving) {
+      // "time alone keeps the date": the date of the next meeting as it is now (next), or of the series' own next time (all)
+      const current = localParts((nextOnly ? meeting.start_at : regular) * 1000, tzRes.tz);
       const start = buildStart({ dateInput: o.date, timeInput: o.time, tz: tzRes.tz, nowSec, fallbackLocal: current });
       if (!start.ok) return fail(start.message);
+      if (nextOnly) {
+        const following = nextOccurrence(regular, meeting.repeat, meeting.timezone, regular);
+        if (following !== null && start.startAt >= following) {
+          return fail(
+            `Only the next meeting moves with \`apply_to:next\`, so it has to stay before the one after it (${ts(following, 'F')}). To move every meeting, leave out \`apply_to\`.`,
+          );
+        }
+        changes.regular_start_at = regular;
+        if (synced && start.startAt !== meeting.start_at) changes.gcal_instance_move = 1;
+      } else if (meeting.regular_start_at !== null && meeting.regular_start_at !== undefined) {
+        changes.regular_start_at = null; // the series moves: the earlier one-off move of the next meeting is replaced
+        changes.gcal_instance_move = 0;
+      }
       changes.start_at = start.startAt;
       ambiguous = Boolean(start.ambiguous);
     }
@@ -353,7 +398,6 @@ async function cmdUpdate(ctx, o) {
   }
 
   // ---- Google Calendar ----
-  const synced = Boolean(meeting.gcal_owner_id && meeting.gcal_event_id);
   if (o.repeat !== undefined) {
     if (synced && o.repeat !== meeting.repeat) {
       return fail(
@@ -398,6 +442,13 @@ async function cmdUpdate(ctx, o) {
     if (o.team !== undefined || team.key) changes.guest_team_key = team.key;
   }
 
+  // A weekdays series must stay on weekdays: checked against the meeting as it will be (new time, zone or repeat, or the old ones).
+  if (!nextOnly && ('start_at' in changes || 'timezone' in changes || 'repeat' in changes) &&
+    (changes.repeat ?? meeting.repeat) === 'weekdays' &&
+    isWeekendLocal(changes.start_at ?? meeting.start_at, changes.timezone ?? meeting.timezone)) {
+    return fail(WEEKEND_START);
+  }
+
   if (!Object.keys(changes).length) {
     if (o.calendar === true && synced) return fail('This meeting is already on a Google Calendar, so there is nothing to change.');
     return fail('Nothing to change. Add at least one option besides `name` (for example `time` or `location`).');
@@ -434,13 +485,24 @@ async function cmdUpdate(ctx, o) {
   if (syncNow) await markMeetingDirty(db, meeting.id, followupFrom(ctx)); // the sync always goes through the OWNER's script
 
   const extraLines = [...recordingLines];
+  if (nextOnly) {
+    extraLines.push(
+      updated.start_at === regular
+        ? 'Only the next meeting changed: it is back at its usual time.'
+        : `Only the next meeting moves (its usual time is ${ts(regular, 'F')}). The meetings after it keep their usual time.`,
+    );
+  } else if (moving && repeating && meeting.regular_start_at !== null && meeting.regular_start_at !== undefined) {
+    extraLines.push('Every meeting moves to the new time, including the next one that had been moved on its own.');
+  }
   if (attach) {
     extraLines.push(await teamLine(db, updated));
     extraLines.push(`Calendar: will be added to ${attach.email ?? 'your Google Calendar'} shortly.`);
   } else if (synced) {
     extraLines.push(await teamLine(db, updated));
     extraLines.push(
-      guestVisible
+      nextOnly && guestVisible
+        ? "Calendar: only that meeting will be moved in Google Calendar shortly (guests get Google's update email for it)."
+        : guestVisible
         ? "Calendar: the Google event will be updated shortly (guests get Google's update email)."
         : syncNow
           ? 'Calendar: retrying the Google sync that failed earlier.'
@@ -464,11 +526,41 @@ async function cmdCancel(ctx, o) {
   if (!canManage(interaction, meeting, userId)) {
     return fail('Only the person who created this meeting, or someone with Manage Server, can cancel it.');
   }
+  // apply_to:next on a repeating meeting cancels only the next one; a one-off meeting has no series, so it is cancelled as usual.
+  if (o.apply_to === 'next' && meeting.repeat && meeting.repeat !== 'none') return skipNext(ctx, meeting);
   // Cancels the meeting and its reminders. A meeting on a Google Calendar is also queued so the sync
   // step deletes the event (guests get Google's cancellation email); failures are reported privately.
   await cancelMeeting(db, meeting.id, nowSec);
   if (meeting.gcal_owner_id && meeting.gcal_event_id) await markMeetingDirty(db, meeting.id, followupFrom(ctx));
   return reply(cancelText(meeting));
+}
+
+/**
+ * /cancel-meeting apply_to:next: the next meeting of a repeating series does not happen (no reminder, start message or recording);
+ * the series goes on from the one after it, at its usual time. A next meeting that had been moved on its own is the one skipped.
+ * On Google Calendar only that occurrence is cancelled (gcal_skip_start_at: its original start, which identifies it in the series).
+ */
+async function skipNext(ctx, meeting) {
+  const { db, nowSec } = ctx;
+  const synced = Boolean(meeting.gcal_owner_id && meeting.gcal_event_id);
+  const onGoogle = synced && Boolean(meeting.gcal_created);
+  // Same rule as moving the next meeting: two Google changes waiting at once could be sent in the wrong order (or one lost).
+  if (onGoogle && (meeting.gcal_dirty || meeting.gcal_skip_start_at)) {
+    return fail('The last change to this meeting is still being sent to Google Calendar. Try again in a minute.');
+  }
+  const skipped = meeting.start_at; // when the next meeting was going to happen (its moved time, if it was moved)
+  const original = meeting.regular_start_at ?? meeting.start_at; // the series' own time for it
+  const next = nextOccurrence(original, meeting.repeat, meeting.timezone, Math.max(original, nowSec));
+  if (next === null) return fail('I could not work out when the meeting after the next one is, so nothing was cancelled.');
+
+  const changes = { start_at: next, regular_start_at: null, gcal_instance_move: 0 };
+  if (onGoogle) changes.gcal_skip_start_at = original;
+  await updateMeeting(db, meeting.id, changes, nowSec);
+  const updated = { ...meeting, ...changes };
+  const { reminderScheduled } = await replaceJobs(db, updated, nowSec);
+  // On Google: cancel that one occurrence; for an event not created yet, it is created from the new next meeting instead.
+  if (synced) await markMeetingDirty(db, meeting.id, followupFrom(ctx));
+  return reply(skipText(updated, { skipped, calendar: onGoogle ? 'occurrence' : synced ? 'pending' : null }));
 }
 
 async function cmdList(ctx) {
@@ -480,7 +572,7 @@ async function cmdList(ctx) {
   const lines = meetings.map((m) => {
     const bits = [`**${m.name}** — ${ts(m.start_at, 'F')} (${ts(m.start_at, 'R')})`, `<#${m.channel_id}>`];
     bits.push(m.reminder_minutes > 0 ? `reminder ${formatReminder(m.reminder_minutes)}` : 'no reminder');
-    if (m.repeat === 'weekly') bits.push('weekly');
+    if (repeatLabel(m.repeat)) bits.push(repeatLabel(m.repeat));
     let line = `• ${bits.join(' · ')}`;
     const problem = failed.get(m.id);
     if (problem) line += `\n   Problem: the ${problem.kind} message failed: ${problem.last_error}`;
@@ -706,7 +798,7 @@ async function cmdPresets(ctx) {
     bits.push(p.channel_id ? `<#${p.channel_id}>` : 'current channel');
     bits.push(p.reminder_minutes > 0 ? `reminder ${formatReminder(p.reminder_minutes)}` : 'no reminder');
     bits.push(`duration ${p.duration_min ? formatReminder(p.duration_min) : '1 h'}`);
-    if (p.repeat === 'weekly') bits.push('weekly');
+    if (repeatLabel(p.repeat)) bits.push(repeatLabel(p.repeat));
     if (p.role_id) bits.push(`pings ${formatRoles(p)}`);
     if (p.guest_team_key) bits.push(`team ${teams.get(p.guest_team_key) ?? `${p.guest_team_key} (deleted)`}`);
     bits.push(p.calendar === 0 ? 'calendar off' : 'calendar on');
@@ -787,7 +879,7 @@ async function handleAutocomplete(interaction, ctx) {
   const focused = inner.find((o) => o.focused);
   let choices = [];
   if (command === 'recording' && focused?.name === 'name' && ctx.guildId) {
-    // /recording setup and /recording delete both name a recording setup (voice-channel's `name` is free text, no autocomplete).
+    // /recording setup and /recording delete both name a recording setup.
     choices = (await searchNamedSetupNames(ctx.db, ctx.guildId, focused.value)).map((n) => ({ name: n.slice(0, 100), value: n }));
   } else if (focused?.name === 'recording_setup' && ctx.guildId) {
     // Offered only when the meeting's location is a Discord voice channel link: typed in this command, or else the one saved on

@@ -5,7 +5,7 @@ import { EngineError } from '../pipeline/groq.mjs';
 import { RateLimiter, cfLimiter } from '../pipeline/limiter.mjs';
 import { FALLBACK_SUFFIX, draftMergeSystem, mapSystem, mergeNotesSystem, reduceSystem, singleSystem } from '../pipeline/prompts.mjs';
 import { verifySummary, itemWords, parseTranscriptLines, UNVERIFIED } from '../pipeline/verify.mjs';
-import { CHUNK_OUTPUT_TOKENS, DEFAULT_SINGLE_MAX_TOKENS, FINAL_OUTPUT_TOKENS, chunkText, estimateTokens, runSummaryChain, summarize } from '../pipeline/summary.mjs';
+import { CHUNK_OUTPUT_TOKENS, DEFAULT_SINGLE_MAX_TOKENS, FINAL_OUTPUT_TOKENS, chunkText, dropAttendanceSteps, estimateTokens, mergeDuplicateSteps, runSummaryChain, stripTimestamps, summarize } from '../pipeline/summary.mjs';
 import { CLOUDFLARE_MODELS, buildSummaryProviders, parseOrder } from '../pipeline/providers.mjs';
 import { fetchSummaryBudget } from '../pipeline/budget.mjs';
 import { GEMMA_LABEL, GEMMA_MODEL, GPT_OSS_LABEL, GPT_OSS_MODEL, LLAMA_LABEL, LLAMA_MODEL, chatNeurons, embeddingNeurons, secondsUntilMidnightUtc, utcDay } from '../src/neurons.js';
@@ -442,7 +442,7 @@ test('chain: unmatched items are marked and counted in the result', async () => 
   const invented = GOOD.replace('- Alice: send the pricing deck [00:10:20]', '- Zed: rebuild the data lake [00:10:20]');
   const r = await runSummaryChain({ transcriptBody: TRANSCRIPT, providers: [provider('cloudflare-llama', LLAMA_LABEL, recorder(invented))] });
   assert.equal(r.flagged, 1);
-  assert.match(r.text, /rebuild the data lake \[00:10:20\] \(unverified\)/);
+  assert.match(r.text, /rebuild the data lake \(unverified\)/);
 });
 
 test('chain: the meeting context reaches the prompt, the provider\'s options are used, and a wrong weekday date is corrected', async () => {
@@ -461,9 +461,9 @@ test('chain: the meeting context reaches the prompt, the provider\'s options are
   assert.ok(cf.calls.every((c) => c.maxTokens === 2000));
   assert.match(cf.calls[0].system, /- Meeting name: Sales\n- Date: Monday 23 November 2026 \(UTC\)\./);
   assert.match(cf.calls[0].system, /- Speakers \(their Discord names\): Sam, Alice/);
-  assert.match(r.text, /by Friday 27 November \[00:10:20\]/, 'the weekday is trusted and the day corrected');
+  assert.match(r.text, /by Friday 27 November$/m, 'the weekday is trusted and the day corrected');
   assert.equal(r.datesFixed, 1);
-  assert.match(r.actions, /^- Alice: send the pricing deck by Friday 27 November \[00:10:20\]$/, 'the stored next steps stop before the footer');
+  assert.match(r.actions, /^- Alice: send the pricing deck by Friday 27 November$/, 'the stored next steps stop before the footer');
   assert.ok(logs.some((l) => /corrected 1 date\(s\)/.test(l)));
   assert.ok(!logs.join('\n').includes('pricing deck'));
 });
@@ -556,4 +556,108 @@ test('verify: word forms, names and acronyms count; generic words (dates, "compl
   assert.equal(flagged('Omar: complete the rotation task by Friday [00:32:22]'), 1, 'only "complete" and "Friday" match: generic, so not enough');
   assert.equal(flagged('Omar: book the venue in Lisbon [00:23:21]'), 1, 'invented');
   assert.deepEqual(itemWords('- Ana: Add the FPS check and ask Raj [00:01:00]'), ['fps', 'check', 'raj'], '"Add" and "ask" are too common to count');
+});
+
+test('the finished notes carry no timestamps, in topics or next steps; an (unverified) mark stays', () => {
+  const notes = [
+    'Export and preview',
+    '',
+    '**Preview**',
+    '- Objection (Lena): fonts differ in the browser [00:03:50]',
+    '- The cap is 0.5x to 2x [04:24] and stays (00:04:30) [00:04:31 - 00:04:40]',
+    '',
+    '**Next steps**',
+    '- Lena: ask Raj before Thursday 10 March [00:04:05]',
+    '- Omar: book the venue [00:05:00] (unverified)',
+  ].join('\n');
+  assert.equal(
+    stripTimestamps(notes),
+    'Export and preview\n\n**Preview**\n- Objection (Lena): fonts differ in the browser\n- The cap is 0.5x to 2x and stays (00:04:30)\n\n**Next steps**\n- Lena: ask Raj before Thursday 10 March\n- Omar: book the venue (unverified)',
+  );
+});
+
+test('the same task taken on by two people at the same moment becomes one next step with both owners', () => {
+  const notes = [
+    '**Timeline**',
+    '- Sam: follow up with Raj is discussed [00:08:52]',
+    '',
+    '**Next steps**',
+    '- Priya: reach out to Raj to ensure work is on schedule [00:06:04]',
+    '- Sam: follow up with Raj [00:08:52]',
+    '- Priya: follow up with Raj again on 28 November [00:08:52]',
+    '- Unassigned: follow up with Raj [00:08:52]',
+    '- Omar: review the branch [00:08:52]',
+    '- Lena: review the branch and the icons [00:09:10]',
+  ].join('\n');
+  const r = mergeDuplicateSteps(notes);
+  assert.equal(r.merged, 2);
+  assert.equal(
+    r.text,
+    [
+      '**Timeline**',
+      '- Sam: follow up with Raj is discussed [00:08:52]',
+      '',
+      '**Next steps**',
+      '- Priya: reach out to Raj to ensure work is on schedule [00:06:04]',
+      '- Sam, Priya: follow up with Raj again on 28 November [00:08:52]',
+      '- Omar: review the branch [00:08:52]',
+      '- Lena: review the branch and the icons [00:09:10]',
+    ].join('\n'),
+    'a different timestamp or a different task stays separate; "Unassigned" gives way to a named owner; topics are untouched',
+  );
+  assert.equal(mergeDuplicateSteps('- A: x [00:00:01]').merged, 0, 'no Next steps heading: nothing changes');
+});
+
+test('a next step that is only joining a meeting is removed; booking one stays', () => {
+  const notes = [
+    '**Sync**',
+    '- Nadia will join the call tomorrow',
+    '',
+    '**Next steps**',
+    '- Nadia: join the follow-up meeting on Sunday 29 November if possible [00:32:35]',
+    '- Omar: attend the stand-up on Monday [00:33:00]',
+    '- Lena: schedule a meeting with Raj about the preview [00:04:05]',
+    '- Maya: join the two clips into one export [00:05:00]',
+  ].join('\n');
+  const r = dropAttendanceSteps(notes);
+  assert.equal(r.dropped, 2);
+  assert.equal(
+    r.text,
+    '**Sync**\n- Nadia will join the call tomorrow\n\n**Next steps**\n- Lena: schedule a meeting with Raj about the preview [00:04:05]\n- Maya: join the two clips into one export [00:05:00]',
+    'topic bullets, booking a meeting and "join" used for something else all stay',
+  );
+  assert.equal(dropAttendanceSteps('**Next steps**\n- Omar: attend the call [00:01:00]').text, '**Next steps**\n- None recorded');
+});
+
+test('chain: the delivered summary has no timestamps and joins a repeated task', async () => {
+  const body = '[00:00:05] Sam: I will follow up with Raj. Priya, can you follow up with Raj tomorrow as well?\n[00:00:12] Priya: Sure.';
+  const answer = 'Raj follow-up\n\n**Raj**\n- Raj is late [00:00:05]\n\n**Next steps**\n- Sam: follow up with Raj [00:00:05]\n- Priya: follow up with Raj tomorrow [00:00:05]';
+  const chat = { requests: 0, usage: {}, async complete() { this.requests++; return answer; } };
+  const r = await runSummaryChain({ transcriptBody: body, providers: [{ name: 'fake', label: 'a fake model', chat }] });
+  assert.ok(r.ok);
+  assert.ok(!/\[\d\d:\d\d(:\d\d)?\]/.test(r.text), r.text);
+  assert.match(r.actions, /^- Sam, Priya: follow up with Raj tomorrow$/m);
+});
+
+test("a due date on the meeting's own day is removed from a next step unless someone said today, tonight or end of day", async () => {
+  const { dropMeetingDayDueDates } = await import('../pipeline/dates.mjs');
+  const lines = parseTranscriptLines(['[00:20:30] Priya: I will ask Ana and Sam about this.', '[00:30:00] Omar: I can send it tonight.'].join('\n'));
+  const start = Date.UTC(2026, 10, 28, 17, 1); // Saturday 28 November
+  const notes = [
+    '**Topic**',
+    '- Deadline is 28 November',
+    '',
+    '**Next steps**',
+    '- Priya: ask Ana and Sam about uploads, by today 28 November [00:20:30]',
+    '- Priya: ask again, by Saturday 28 November (EST) [00:20:30]',
+    '- Omar: send the build by 28 November [00:30:00]',
+    '- Omar: finish the export by Sunday 29 November [00:20:30]',
+  ].join('\n');
+  const r = dropMeetingDayDueDates(notes, start, 'UTC', lines);
+  assert.equal(r.dropped, 2);
+  assert.equal(
+    r.text,
+    '**Topic**\n- Deadline is 28 November\n\n**Next steps**\n- Priya: ask Ana and Sam about uploads [00:20:30]\n- Priya: ask again [00:20:30]\n- Omar: send the build by 28 November [00:30:00]\n- Omar: finish the export by Sunday 29 November [00:20:30]',
+  );
+  assert.equal(dropMeetingDayDueDates(notes, null, 'UTC', lines).dropped, 0, 'no meeting date: nothing changes');
 });

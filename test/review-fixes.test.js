@@ -113,8 +113,8 @@ test('editor script: a refusal (any 4xx) is shown and never retried; only networ
 
 test('editor script: typing is saved before asking the AI, and leaving with a proposal open (or unsaved text) asks first', () => {
   const ask = EDITOR_SCRIPT.slice(EDITOR_SCRIPT.indexOf('function ask(instruction)'));
-  assert.ok(ask.indexOf('if (domToText(notes) !== lastSaved) save();') < ask.indexOf('editable(false)'), 'saved before the notes are locked for the request');
-  assert.match(EDITOR_SCRIPT, /if \(saving \|\| previewOpen \|\| domToText\(notes\) !== lastSaved\) \{ e\.preventDefault\(\); e\.returnValue = ''; \}/);
+  assert.ok(ask.indexOf('if (fullText() !== lastSaved) save();') < ask.indexOf('editable(false)'), 'saved before the notes are locked for the request');
+  assert.match(EDITOR_SCRIPT, /if \(saving \|\| previewOpen \|\| fullText\(\) !== lastSaved\) \{ e\.preventDefault\(\); e\.returnValue = ''; \}/);
   assert.match(EDITOR_SCRIPT, /function preview\(j\) \{\n\s*previewOpen = true;/);
   assert.match(EDITOR_SCRIPT, /function finish\(kept\) \{\n\s*previewOpen = false;/);
 });

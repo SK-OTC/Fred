@@ -57,7 +57,7 @@ async function main() {
     process.exit(0);
   }
   const cfg = parseSessionConfig(process.env, remote.found ? remote.team : null);
-  log(remote.found ? 'recording settings: from /recording voice-channel' : `recording settings: from TEAM_CONFIG (${remote.reason})`);
+  log(remote.found ? 'recording settings: from the Worker (/recording setup)' : `recording settings: from TEAM_CONFIG (${remote.reason})`);
   mkdirSync(OUT_DIR, { recursive: true });
   log(`node ${process.version}; team config found; limit ${cfg.maxMinutes} min`);
   // Transcription engines, in ENGINE_ORDER (default: Parakeet first, Groq Whisper as the fallback). Parakeet starts loading its
@@ -72,6 +72,12 @@ async function main() {
   const channel = await client.channels.fetch(cfg.channelId);
   if (!channel || channel.type !== ChannelType.GuildVoice) throw new Error('CHANNEL_ID is not a normal voice channel');
   if (!channel.joinable) throw new Error('The bot cannot join that channel (needs View Channel and Connect, and the channel must not be full)');
+  // The transcript heading is the voice channel's name (there is no per-channel name any more). Control characters and the
+  // asterisks that would break the bold heading are removed.
+  if (cfg.team.nameFromChannel) {
+    const fromChannel = String(channel.name ?? '').replace(/[\u0000-\u001f\u007f*]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (fromChannel) cfg.team.name = fromChannel;
+  }
   const guild = channel.guild;
   const me = guild.members.me ?? (await guild.members.fetchMe());
   if (me.voice.channelId) throw new Error('The bot is already in a voice channel in this server (one recording at a time per bot per server)');

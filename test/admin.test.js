@@ -91,7 +91,8 @@ test('GET /t/<token>/admin shows the summary as readers see it, editable, plus t
   assert.match(res.headers.get('Content-Security-Policy'), /form-action 'self'/);
   assert.match(res.headers.get('Cache-Control'), /no-store/);
   const html = await res.text();
-  assert.match(html, /<h1>Meeting summary<\/h1>/);
+  // this summary starts with a heading (the format before 2026-11-23), so it has no topic: the heading is empty, to be typed in
+  assert.match(html, /<h1 id="title" class="title" data-placeholder="Meeting summary"><\/h1>/);
   assert.match(html, /<div id="notes" class="notes" data-version="0"><h2><span class="hash" aria-hidden="true">#<\/span>Summary<\/h2>/, 'drawn as the reader page draws it');
   assert.match(html, /<noscript>[\s\S]*<textarea id="summary" name="summary"[^>]*>\n\*\*Summary\*\*[\s\S]*<\/noscript>/, 'the text box is the fallback without JavaScript');
   assert.ok(html.includes('Alice said the budget is forty thousand'));

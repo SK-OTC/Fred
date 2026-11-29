@@ -1,4 +1,5 @@
 // Merging every speaker's lines into one readable transcript.
+import { localStamp, zoneLabel } from '../src/time.js';
 
 export function hhmmss(sec) {
   const s = Math.max(0, Math.round(sec));
@@ -57,8 +58,9 @@ export function engineLine({ engines, labels = {}, primaryName = null, fallbackN
   return `Transcribed with ${used.map(show).join(', ')} (backup engine used for ${parts}).`;
 }
 
-export function buildHeader({ startedAt, lengthSec, speakers, names, engines, labels = {}, primaryName = null, fallbackName = null, fallbackBatches = 0, failedBatches = 0 }) {
-  const when = startedAt ? new Date(startedAt).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'unknown time';
+export function buildHeader({ startedAt, timezone = 'UTC', lengthSec, speakers, names, engines, labels = {}, primaryName = null, fallbackName = null, fallbackBatches = 0, failedBatches = 0 }) {
+  const at = new Date(startedAt ?? NaN).getTime();
+  const when = Number.isFinite(at) ? `${localStamp(at, timezone)} (${zoneLabel(at, timezone)})` : 'unknown time';
   const who = speakers.map((s) => `${names[s.label]} (${mmss(s.speechSec)} speaking)`).join(', ') || 'nobody detected';
   const lines = [
     'MEETING TRANSCRIPT',

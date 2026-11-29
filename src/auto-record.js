@@ -10,13 +10,13 @@
 //   1. the location is a Discord channel link, recording is configured on this Worker, and the link is for THIS meeting's server
 //   2. this occurrence of the meeting has not already been handled (the job can be delivered twice, and a failed start message is
 //      retried): the earlier session is reported instead, and the database refuses a second session for the same occurrence
-//   3. that voice channel is allowed with /recording voice-channel (the same gate /start-recording applies)
-//   4. nothing is being recorded in the server right now (the recorder cannot join a second channel)
-//   5. Discord says it is a voice channel in that server which the bot can see
+//   3. nothing is being recorded in the server right now (the recorder cannot join a second channel)
+//   4. Discord says it is a voice channel in that server which the bot can see
+// There is no voice channel allowlist: Discord's own permissions decide which channels the bot can join.
 // Then the meeting's named recording setup is resolved (a missing one falls back to Default, and `fallback` says so) and its
 // channels are fixed on the session. What this cannot check from the Worker: that the bot may Connect, or that the channel is not
 // full. The recorder checks both when it tries to join, and if it cannot, the session ends as failed with that reason.
-import { findLiveSessions, findSessionForMeeting, findSessionForOccurrence, getRecordingSetup, failStaleSessions } from './recording-store.js';
+import { findLiveSessions, findSessionForMeeting, findSessionForOccurrence, failStaleSessions } from './recording-store.js';
 import { launchSession, openSession } from './recording-start.js';
 import { resolveNamedSetup, sessionRouting } from './named-setups.js';
 import { parseChannelLink } from './voice-link.js';
@@ -48,9 +48,6 @@ export async function autoRecord({ db, discord, recorder, meeting, fireAt, nowSe
   // A start job delivered twice, or retried because its message failed, must not start a second recording.
   const earlier = (await findSessionForOccurrence(db, meeting.id, fireAt)) ?? (await findSessionForMeeting(db, meeting.id, fireAt));
   if (earlier) return already(earlier, channelId);
-
-  const vcSetup = await getRecordingSetup(db, channelId, meeting.guild_id);
-  if (!vcSetup) return no('no_setup', 'that voice channel is not allowed with /recording voice-channel', { channelId });
 
   await failStaleSessions(db, meeting.guild_id, nowSec);
   const live = await findLiveSessions(db, meeting.guild_id);

@@ -244,7 +244,8 @@ on to Cloudflare for the summary. Groq Whisper is the fallback.
 
 ### Glossary: spellings of names and terms
 
-The glossary (set with `/recording voice-channel glossary:`, up to 500 characters) lists correct spellings, separated by commas.
+The glossary (set for the whole server with `/recording setup name:Default glossary:`, up to 500 characters) lists correct
+spellings, separated by commas.
 An entry may list known mishearings after `=`, separated by `|`:
 
 ```
@@ -370,7 +371,7 @@ bearer token) to call the Worker's recorder API:
 | Call | Used for |
 |------|----------|
 | `GET /api/sessions/<id>/stop` | Polled every 15 s: has someone asked it to stop? |
-| `GET /api/sessions/<id>/config` | Where this session's results go (its voice channel's `/recording voice-channel`, the server's save/post and its recording setup); 409 once the session has ended |
+| `GET /api/sessions/<id>/config` | Where this session's results go (the server's post, glossary and language, and its recording setup; save is always true); 409 once the session has ended |
 | `POST /api/sessions/<id>/finish` | Tells the Worker the job ended (done or failed), freeing the channel |
 | `GET /api/ai-budget` | Whether today's shared Neuron budget still allows a Cloudflare summary |
 | `POST /api/transcripts` | Stores the finished transcript and returns the private link |
@@ -387,11 +388,14 @@ instead of your `wrangler login`, so commands such as `npm run db:migrate:remote
 
 | Command | What it does |
 |---------|--------------|
-| `/start-recording [channel]` | Records the voice channel you are in (or the one you pick). The Worker starts the GitHub job; the bot joins within about a minute. It uses the Default recording setup (below). The channel where you typed the command is remembered: that is where the transcript and summary go when the Default setup names no private channel (see `/recording setup`) |
+| `/start-recording [channel]` | Records the voice channel you are in (or the one you pick). The Worker starts the GitHub job; the bot joins within about a minute. It uses the Default recording setup (below): nothing is posted in a channel; the transcript file, the summary and its link are sent to you in a private message, and you decide where to share them |
 | `/stop-recording [channel] [force]` | The bot leaves within about 15 seconds, then transcribes and posts as usual. Only the person who started it, or someone with Manage Server, can stop it. `force:True` clears a stuck recording |
 
-Anyone in the server can start a recording, but only in a voice channel an admin has allowed with `/recording voice-channel` (below). Otherwise
-`/start-recording` says so right away.
+Anyone in the server can start a recording in any voice channel **the bot may join**. There is no list of allowed channels in the
+bot: which voice channels it can record is set in Discord itself, with the bot's **View Channel** and **Connect** permissions on
+each channel (or category). `/start-recording` checks with Discord that the channel is a voice channel in this server that the bot
+can see, and says so right away if not; whether it may Connect (or the channel is full) the recorder finds out when it joins, and
+the session then ends as failed with that reason. The transcript heading is the voice channel's name.
 
 ### Scheduled meetings that record by themselves
 
@@ -401,9 +405,8 @@ the bot checks the meeting's **`location`**. If it is a link to a Discord voice 
 `https://discord.com/channels/<server id>/<voice channel id>`. Anything else (a Google Meet or Zoom link, a message link, a
 `<#channel>` mention, plain text) never records, and the normal "starting now" message is posted with nothing added.
 
-It also requires all of these: the link is for the meeting's own server; the channel is a voice channel the bot can see; the
-channel is allowed with `/recording voice-channel`; nothing is already being recorded in this server (so the bot never joins a second call or
-rejoins one it is in). **The outcome is shown** in one line under the "starting now" message: `🔴 Recording: …` with the
+It also requires all of these: the link is for the meeting's own server; the channel is a voice channel the bot can see; nothing
+is already being recorded in this server (so the bot never joins a second call or rejoins one it is in). **The outcome is shown** in one line under the "starting now" message: `🔴 Recording: …` with the
 recording setup used, or `⚠️ Not recorded: …` with a fixed reason (never an error text). The `/new-meeting` reply already says
 whether the meeting will record, with which setup, and where its results will go.
 
@@ -411,8 +414,8 @@ whether the meeting will record, with which setup, and where its results will go
 twice, or retried because its message failed, finds that session and says "already started" instead of recording again. A GitHub
 job that is re-run after its session ended is refused by the Worker (HTTP 409) and exits without joining or posting.
 
-Who can schedule meetings, and so who can trigger a recording, is whatever you allow in Discord's command permissions; the
-`/recording voice-channel` gate still decides which voice channels can ever be recorded. The bot posts its usual notice in the voice
+Who can schedule meetings, and so who can trigger a recording, is whatever you allow in Discord's command permissions; the bot's
+own channel permissions (View Channel, Connect) decide which voice channels can ever be recorded. The bot posts its usual notice in the voice
 channel when it joins. If it cannot Connect, or the channel is full, the recorder finds out only when it tries to join and the
 session ends as failed.
 
@@ -423,45 +426,53 @@ handlers check the permission again. A server's settings are never visible to, o
 
 | Command (needs Manage Server) | What it does |
 |---------|--------------|
-| `/recording voice-channel voice_channel [name] [backup_channel] [language] [glossary] [clear]` | Allows recording that voice channel and saves its transcript heading, audio backup channel, language and glossary. With only `voice_channel`, shows it. Run it again to change one option: the others are kept. `clear:backup_channel` / `clear:glossary` removes one |
-| `/recording setup name [private_channel] [summary_channel] [link_channel] [audio] [clear] [save] [post]` | Creates or changes a recording setup: where a recording's transcript, summary and "recording ready" link go. With only `name`, shows it. `save` and `post` are only accepted on `name:Default` and apply to the whole server (below) |
-| `/recording list` | Shows every recording setup (the Default first), the server's save/post switches, and every voice channel that may be recorded |
-| `/recording delete name` or `/recording delete voice_channel` | Deletes a recording setup (meetings and presets that name it use the Default instead, and say so), or stops a voice channel being recordable. Give exactly one |
+| `/recording setup name [private_channel] [summary_channel] [clear] [post] [glossary] [language]` | Creates or changes a named recording setup: where a recording's transcript and summary go. With only `name`, shows it. The Default has no channels (it always sends privately); `post`, `glossary` and `language` are only accepted on `name:Default` and apply to the whole server (below); `clear:glossary` empties the glossary |
+| `/recording list` | Shows every recording setup (the Default first) and the server's post, language and glossary |
+| `/recording delete name` | Deletes a recording setup (meetings and presets that name it use the Default instead, and say so) |
 
-To add the bot to another server: invite the same bot, give it the permissions below, then run `/recording voice-channel` there.
+To add the bot to another server: invite the same bot and give it the permissions below (View Channel and Connect on the voice
+channels it may record). Nothing has to be set up in the bot before a first recording.
 Nothing in GitHub changes. (Register the commands globally, with no `DISCORD_GUILD_ID`, so they show up in every server.)
 
-#### Which voice channels may be recorded: `/recording voice-channel`
+#### Which voice channels may be recorded: Discord's permissions
 
-* `/start-recording` and scheduled meetings only record a voice channel allowed here. The setting also holds the name shown in the
-  transcript heading (default: the voice channel's name), the spoken language (`en`, `es`, `fr`, …; default `en`), the glossary
-  (up to 500 characters; helps the transcriber spell names and product terms) and an optional private **backup channel** for the
-  audio (also where a transcript file that could not be posted is rescued to).
-* **Checked when you save it.** A newly allowed voice channel is looked up (it must be a voice channel in this server that the bot
-  can see), and a new backup channel gets a real message. If that fails, nothing is saved and you are told which permissions are
-  missing.
-* It does **not** say where transcripts go: that is the recording setup's job (next section).
-* **Private.** The recorder fetches its settings from the Worker with the shared secret, so channel IDs, team names and
-  glossaries never appear in the public GitHub run page or log.
-* Up to 25 voice channels per server. You can delete the `TEAM_CONFIG` secret from GitHub once every channel you record is allowed
-  here.
+* There is no allowlist in the bot (`/recording voice-channel` was removed on 2026-11-25). The bot records any voice channel it may
+  join: give it **View Channel** and **Connect** on the voice channels (or categories) it may record, and deny them where it may not.
+* **The transcript heading** is the voice channel's name.
+* **Glossary and language** are set once for the whole server, on the Default setup:
+  `/recording setup name:Default glossary:LiteCut, CapCut=Cap Cut language:en` (the glossary is up to 500 characters and helps the
+  transcriber spell names and product terms; the language is a 2 or 3 letter code, default `en`). Migration 0019 merged each
+  server's old per-voice-channel glossaries into this one and kept the language most of its channels used.
+* **Time zone of a recording** (since 2026-11-29): the transcript header, its Discord heading, the date the summary is given
+  (and its "tomorrow / Friday" calendar) and the web page's dates are shown in the scheduled meeting's own zone; for
+  `/start-recording`, the starter's `/set-timezone`; else the server's, set with `/recording setup name:Default timezone:Asia/Karachi`
+  (`clear:timezone` removes it); else UTC. The Worker decides and sends it with the session's settings, and keeps it with the
+  transcript (migrations 0025 and 0026). Transcripts saved before that show UTC.
+* **No backup channel, and no audio anywhere:** the audio files are never sent, to a channel or in a private message (the
+  `audio` option was removed on 2026-11-25, and the recorder's audio-sending code was commented out on 2026-11-29). They are
+  deleted with the GitHub machine. A transcript file that cannot be posted is still saved and sent privately to whoever started
+  the recording (for a scheduled meeting: the meeting's creator).
+* **Private.** The recorder fetches its settings from the Worker with the shared secret, so channel IDs and the glossary never
+  appear in the public GitHub run page or log.
 
 #### Where results go: `/recording setup`
 
-**Where transcripts go, in one line:** the recording setup's `private_channel`; if it has none, the Default setup's; if that has
-none either, the channel where `/start-recording` was typed (for a scheduled meeting: the meeting's own channel). So to send every
-transcript to one private channel, run `/recording setup name:Default private_channel:#transcripts`. Note that the start channel
-may be public: set the Default's private channel if transcripts must go somewhere private.
+**Where results go, in one line:** with the **Default** setup, nowhere public: the transcript file, the summary and its link are
+sent in a **private message** to the person who ran `/start-recording` (for a scheduled meeting: the person who created the
+meeting), who decides whether to share them. With a **named** setup: its `private_channel`, or if it has none the meeting's own
+channel (where `/start-recording` was typed).
 
-| Destination | What goes there | Blank means |
+| Destination (named setups only) | What goes there | Blank means |
 |---|---|---|
-| `private_channel` | The transcript file (and the audio files, with `audio:True`) | The Default setup's private channel, else the channel where the recording was started |
-| `summary_channel` | The summary message with the link to the summary page | The Default's summary channel, else the same channel as the transcript |
-| `link_channel` | "The recording is ready" with a Discord link to the transcript message. Only people who can see the private channel can open it, so nothing private is posted here | The Default's link channel, else no link is posted |
+| `private_channel` | The transcript file | The channel where the recording was started (for a scheduled meeting: the meeting's channel) |
+| `summary_channel` | The summary message with the link to the summary page | The same channel as the transcript |
 
 * **The Default setup** (`name:Default`) is used by `/start-recording`, by every meeting that picks no setup, and by meetings that
-  pick one that no longer exists. Until you save it, it is built in with every channel blank. Other setups take their blank
-  channels from it, so a setup that only sets a summary channel still sends the transcript to the Default's private channel.
+  pick one that no longer exists. Since 2026-11-29 it has no channels: `private_channel`, `summary_channel` and `clear` of a
+  channel are refused on it. Migration 0021 copied any channels the Default had into the named setups that had left theirs blank
+  (those used to inherit them), so no named setup changed where it posts, then cleared them on the Default.
+* **The private message** holds the transcript file first, then the summary with its link. It fails if that person does not accept
+  private messages from server members; the transcript is still saved (the job's notes say the message could not be sent).
 * **Picking one:** `/new-meeting … location:<voice channel link> recording_setup:<name>` (autocomplete lists setups only when the
   location is a Discord voice channel link; any other location with `recording_setup` is refused). Presets store one too
   (`/add-update-preset … recording_setup:<name>`), and `/update-meeting` can change it. A name that does not exist falls back to
@@ -472,30 +483,26 @@ may be public: set the Default's private channel if transcripts must go somewher
 * **Fixed per recording:** the channels are copied onto the recording session when it starts, so editing a setup mid-meeting does
   not move that meeting's transcript.
 * **Failures never leak private content.** A summary channel the bot cannot post in: the private channel says so and gets the
-  summary. A link channel that fails is only logged. Audio only ever goes to a channel named as private (with `audio:True`), or to
-  the voice channel's backup channel. The transcript file never goes to the summary or link channel.
+  summary. The audio is never posted, and neither is a separate "recording is ready" link (the `link_channel` option was removed
+  on 2026-11-26; migration 0020 cleared saved ones). The transcript file never goes to the summary channel.
 * Up to 25 setups per server; names up to 50 characters.
 
 The summary link opens the summary page, which has a question box over the transcript. Anyone who can see the summary channel can
 therefore ask questions about the meeting. Pick a summary channel whose readers may know what was said.
 
-#### Save and post, for the whole server: `/recording setup name:Default save: post:`
+#### Saving (always on) and post, for the whole server: `/recording setup name:Default post:`
 
-* **Save** (default on) keeps the transcript and summary in the database. That is what the private web page, its question box and
-  the `/admin` editing use.
-* **Post** (default on) sends the transcript file and the summary into the channels the recording setup names. Off wins over
-  every recording setup: nothing is posted in any channel.
-* These two are per server, so they are only accepted on the Default setup; any other setup refuses them.
-* **Save off, post on:** the transcript and the **whole** summary are posted (over several messages if needed). There is no web
-  page, question box or link.
-* **Post off, save on:** nothing is posted in any channel. The summary and its web link are sent in a **private message to the
-  person who started the recording**. (Discord only allows an ephemeral reply for 15 minutes after a command, and a recording
-  finishes later, so a private message is used.) It fails quietly if that person does not accept messages from the bot, and a
-  recording started from a scheduled meeting has no such person, so nothing is delivered for it (it is still saved).
-* **Both off** is refused: the recording would be thrown away.
+* **Saving is always on** (the `save` option was removed on 2026-11-25; migration 0020 turned it back on where it was off): every
+  transcript and summary is kept in the database, which is what the private web page, its question box and the `/admin` editor use.
+* **Post** (default on) lets named setups send the transcript file and the summary into their channels. Off wins over every
+  recording setup: nothing is posted in any channel. It is per server, so it is only accepted on the Default setup.
+* **Post off:** every recording is delivered like the Default's: the transcript file, the summary and its web link are sent in a
+  **private message to the person who started the recording** (for a scheduled meeting: the meeting's creator). (Discord only
+  allows an ephemeral reply for 15 minutes after a command, and a recording finishes later, so a private message is used.) It
+  fails quietly if that person does not accept messages from the bot (the transcript is still saved).
 * **If the transcript file cannot be posted** (for example the bot may not Attach Files in that channel, or Discord fails), the
-  transcript is still saved, and the file is sent privately to the person who started the recording, or else put in the backup
-  channel; the channel is told which. The job log warns at the start when the bot may not Attach Files there. Only when the file
+  transcript is still saved, and the file is sent privately to the person who started the recording (for a scheduled meeting:
+  the meeting's creator); the channel is told. The job log warns at the start when the bot may not Attach Files there. Only when the file
   can be kept nowhere at all (not posted, not saved, not sent) is the run marked failed.
 
 **Upgrading from the older commands** (migration `0017`): `/setup-recording`, `/recording-settings`, `/remove-recording-setup`
@@ -649,6 +656,13 @@ round-trip exactly. Two people editing at once cannot silently overwrite each ot
 started from (`summary_version`, migration 0018), and a save from an older version is refused, with the choice to load the
 other version or keep yours. Without JavaScript the page falls back to a plain text box.
 
+**The heading is the meeting's topic.** The model writes the notes' first line as a short title naming the meeting's main
+subject (`pipeline/prompts.mjs`); both pages show that line as the big heading (and the browser tab's title) instead of a generic
+"Meeting summary". On `/admin` the heading is editable on its own (one line; Enter moves to the notes) and is saved as the notes'
+first line, followed by a blank line. A line counts as the topic only when it is plain text (not a heading, list item, quote or
+subtext) of at most 150 characters with more notes after it. Summaries written before 2026-11-23 start with a bold heading, so
+they have no topic: they show "Meeting summary", and on `/admin` you can type one into the empty heading.
+
 **Edit with AI** (the right-hand panel on `/admin`, when a Q&A model is available): type an instruction such as "Change all
 occurrences of Toma to Thomas" or "Remove the second section". The model (the Q&A model, Gemma 4 by default) gets the notes
 as they are in the editor plus the meeting's transcript, and **proposes** the change: renames are applied in code to whole
@@ -792,10 +806,18 @@ runs on the same meeting differed a lot (one missed whole topics), so two drafts
 about 33 Neurons). gpt-oss-120b is detailed but let side chat into the notes more often, at about four times the cost.
 Llama 3.3 with the same prompts stayed vague. Temperature 0 did not make Gemma's runs repeat.
 
-* **The format.** A plain title line, 2 to 5 topic sections (no timestamps on topic bullets, "Pending: ..." for a decision
-  that waits on someone), then one **Next steps** list: `Owner: task, with the detail and due date [hh:mm:ss]`. The word
-  limit is for the whole notes and grows with the meeting: 450 words up to 45 minutes, 150 more per further half hour, at
-  most 900. Notes written before 2026-11-23 have Decisions / Action items / Open questions instead; both are still read.
+* **The format.** A plain title line naming the concrete subjects (never "progress", "update", "discussion"), 2 to 5 topic
+  sections (a decision people argued about gets its own section: proposal, reasons, objections, alternative, what is needed
+  to decide; "Pending: ..." only for a short open item), then one **Next steps** list: `Owner: task, with the detail and
+  due date`. The model writes `[hh:mm:ss]` on each next step so the code can check it against the transcript; after the
+  checks every timestamp is removed, so the team sees none. The word limit is for the whole notes and grows with the
+  meeting: 450 words up to 45 minutes, 150 more per further half hour, at most 900. Notes written before 2026-11-23 have
+  Decisions / Action items / Open questions instead; both are still read.
+* **Clean-up in code after the model** (`pipeline/summary.mjs`, `pipeline/dates.mjs`), because the model ignores these
+  rules some of the time: a weekday/date pair that disagree is corrected; a due date on the meeting's own day is removed
+  unless "today", "tonight" or "end of day" was said within 60 seconds; a next step that is only joining or attending a
+  meeting is removed (booking one stays); the same task given to two people at the same moment becomes one line with both
+  owners; unmatched next steps are marked "(unverified)"; then the timestamps are removed.
 * **What the prompts ask for** (`pipeline/prompts.mjs`; `test/prompts.test.js` pins each rule): the meeting context (UTC
   date, a list of the next seven days' dates to copy from, length, speakers, setup name); specific bullets, never one that
   only names a topic; a leave-out list (joining trouble, small talk, hobbies, job applications and resumes, personal

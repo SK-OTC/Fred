@@ -1,14 +1,14 @@
-// /recording setup | voice-channel | list | delete. Named recording setups say where a recording's transcript, summary and "recording
-// ready" link go (the Default one also carries the server's save/post switches); voice-channel (in setup-commands.js) says which
-// voice channels may be recorded. Also planRecordingSetup, which /new-meeting, /update-meeting and /add-update-preset use to check and
-// describe a meeting's choice.
+// /recording setup | list | delete. Named recording setups say where a recording's transcript, summary and "recording ready" link go;
+// the Default one also carries the whole server's settings: save, post, glossary, language and time zone. There is no voice channel allowlist:
+// the bot records any voice channel Discord lets it join. Also planRecordingSetup, which /new-meeting, /update-meeting and
+// /add-update-preset use to check and describe a meeting's choice.
 //
 // Only people with Manage Server can change setups. Every channel that is newly set is checked against Discord and gets a real
 // message when the setup is saved (so a missing permission shows up now, not after a meeting), in the order private, summary, link:
 // if one fails, nothing is saved and the more public channels have not been told anything.
 import { fail, hasManagePerms, reply } from './replies.js';
-import { NEEDS_MANAGE, TEXT_TYPES, channelProblem, cmdRecordingVoiceChannel, removeVoiceChannel, respondLater, voiceChannelLines } from './setup-commands.js';
-import { getRecordingSetup, getTranscriptSettings, resolveRouting, saveTranscriptSettings } from './recording-store.js';
+import { NEEDS_MANAGE, TEXT_TYPES, channelProblem, respondLater } from './setup-commands.js';
+import { getTranscriptSettings, resolveRouting, saveTranscriptSettings } from './recording-store.js';
 import {
   DEFAULT_SETUP_KEY,
   DEFAULT_SETUP_NAME,
@@ -26,14 +26,16 @@ import {
   sessionRouting,
 } from './named-setups.js';
 import { nameKey } from './store.js';
+import { canonicalTimeZone } from './time.js';
 import { plainName } from './messages.js';
 import { parseChannelLink } from './voice-link.js';
 
 const SNOWFLAKE_RE = /^\d{17,20}$/;
+const LANGUAGE_RE = /^[a-z]{2,3}$/;
+const MAX_GLOSSARY = 500;
 const FIELDS = [
   ['private_channel', 'private_channel_id', 'private channel (transcript)'],
   ['summary_channel', 'summary_channel_id', 'summary channel'],
-  ['link_channel', 'link_channel_id', 'recording-link channel'],
 ];
 
 export const ONLY_DISCORD_LOCATION =
@@ -48,28 +50,31 @@ function tidy(text) {
 /** One setup in plain words. `def` is the Default setup, for the fields this one leaves blank. */
 export function describeSetup(s, def = null) {
   const isDefault = s.name_key === DEFAULT_SETUP_KEY;
+  if (isDefault) {
+    return [
+      `**${plainName(s.name)}**`,
+      "• Nothing is posted in a channel: the transcript file, the summary and its link are sent in a private message to the person who started the recording (for a scheduled meeting: the meeting's creator). They can share them wherever they like.",
+    ].join('\n');
+  }
   const inherited = (field) => !isDefault && !s[field] && def?.[field];
   const ch = (field, blank) => (s[field] ? `<#${s[field]}>` : inherited(field) ? `<#${def[field]}> (from Default)` : blank);
-  const privateId = s.private_channel_id || (!isDefault && def?.private_channel_id) || null;
   return [
     `**${plainName(s.name)}**${s.builtin ? ' (built in: nothing saved yet)' : ''}`,
     `• Transcript file: ${ch('private_channel_id', 'the channel where the recording is started (for a scheduled meeting: the meeting\'s channel)')}`,
     `• Summary and its link: ${ch('summary_channel_id', 'with the transcript')}`,
-    `• Recording-ready link: ${ch('link_channel_id', 'not posted')}`,
-    `• Audio: ${s.audio ? (privateId ? `posted in <#${privateId}>` : 'on, but there is no private channel, so it is not kept') : "not posted here (the voice channel's backup channel gets it, if it has one)"}`,
   ].join('\n');
 }
 
 const postingOffNote = (settings) =>
-  settings.post ? '' : '\nNote: posting is off for the whole server (`/recording setup name:Default post:True` turns it back on), so no channel gets transcripts or summaries (the summary link goes privately to whoever started a recording).';
+  settings.post ? '' : "\nNote: posting is off for the whole server (`/recording setup name:Default post:True` turns it back on), so no channel gets transcripts or summaries (they go privately to whoever started a recording, or the meeting's creator).";
 
 /** The routing a meeting in `meetingChannelId` would get with this setup, in one short phrase. */
 function routeSummary(route) {
-  if (!route.post) return 'posting is off for the whole server, so nothing is posted in a channel';
+  if (route.dmOnly) return "nothing is posted in a channel: the transcript, summary and link are sent privately to the meeting's creator";
+  if (!route.post) return "posting is off for the whole server, so nothing is posted in a channel (the results go privately to the meeting's creator)";
   const at = (id) => (id ? `<#${id}>` : 'nowhere');
   const parts = [`transcript → ${at(route.privateChannelId)}`];
   parts.push(route.summaryChannelId !== route.privateChannelId ? `summary → ${at(route.summaryChannelId)}` : 'summary with the transcript');
-  if (route.linkChannelId) parts.push(`recording link → ${at(route.linkChannelId)}`);
   return parts.join(', ');
 }
 
@@ -100,17 +105,13 @@ export async function planRecordingSetup(ctx, { location, requested, typed = fal
   const { setup, fallback } = await resolveNamedSetup(db, guildId, requested);
   const store = fallback || isDefaultChoice(requested) ? null : setup.name;
   if (fallback) lines.push(`Warning: there is no recording setup called **${plainName(fallback.requested)}**, so the **${DEFAULT_SETUP_NAME}** setup will be used.`);
-  const vcSetup = await getRecordingSetup(db, link.channelId, guildId);
   if (!recorder) {
     lines.push('Recording: not available (recording is not set up on this bot).');
-  } else if (!vcSetup) {
-    lines.push(`Recording: <#${link.channelId}> is not set up for recording, so this meeting will **not** be recorded. A server admin can allow it with \`/recording voice-channel\`.`);
   } else {
     const r = sessionRouting(setup);
     const route = resolveRouting({
       settings: await getTranscriptSettings(db, guildId),
-      setup: vcSetup,
-      session: { start_channel_id: channelId, private_channel_id: r.privateChannelId, summary_channel_id: r.summaryChannelId, link_channel_id: r.linkChannelId, audio_channel_id: r.audioChannelId },
+      session: { setup_name: r.setupName, start_channel_id: channelId, private_channel_id: r.privateChannelId, summary_channel_id: r.summaryChannelId, link_channel_id: r.linkChannelId, audio_channel_id: r.audioChannelId },
     });
     lines.push(`Recording: starts automatically in <#${link.channelId}> at the meeting time, with the **${plainName(setup.name)}** recording setup (${routeSummary(route)}).`);
   }
@@ -121,29 +122,30 @@ export async function planRecordingSetup(ctx, { location, requested, typed = fal
 
 const onOff = (v) => (v ? 'on' : 'off');
 
-/** The server-wide save/post switches in plain words, including what each combination means. */
+/** The server-wide settings (post, glossary, language, time zone) in plain words. Saving is always on, so it is not a setting. */
 export function describeSettings(s) {
+  const glossary = String(s.glossary ?? '');
   const lines = [
-    `• Save (whole server): **${onOff(s.save)}**. ${s.save ? 'Transcripts and summaries are kept, with a private web page (and a question box) for each.' : 'Nothing is kept: there is no web page, no question box and no link.'}`,
-    `• Post (whole server): **${onOff(s.post)}**. ${s.post ? 'Transcripts and summaries are posted in the channels above.' : 'Nothing is posted in any channel, whatever a recording setup says.'}`,
+    `• Post (named setups, whole server): **${onOff(s.post)}**. ${s.post ? 'Named setups post transcripts and summaries in their channels.' : 'Nothing is posted in any channel, whatever a recording setup says.'}`,
+    `• Language (whole server): **${s.language || 'en'}**.`,
+    `• Time zone (whole server): ${s.timezone ? `**${s.timezone}**` : 'not set (UTC)'}. Recordings show dates and times in the meeting's own zone, else the starter's \`/set-timezone\`, else this one.`,
+    `• Glossary (whole server): ${glossary ? (glossary.length > 300 ? `${glossary.slice(0, 297)}...` : glossary) : 'none'}.`,
   ];
-  if (!s.post && s.save) {
+  if (!s.post) {
     lines.push(
-      'Because posting is off, the summary and its web link are sent in a private message to the person who started the recording. ' +
-        'A recording started from a scheduled meeting has no such person, so nothing is delivered for it (it is still saved).',
+      "Because posting is off, every recording's transcript file, summary and web link are sent in a private message to the person who " +
+        "started the recording (for a scheduled meeting: the meeting's creator).",
     );
   }
-  if (s.post && !s.save) lines.push('Because saving is off, the summary is posted in full (there is no web link to carry the rest).');
   return lines.join('\n');
 }
 
 export async function cmdRecording(ctx, sub, o) {
   if (!hasManagePerms(ctx.interaction)) return fail(NEEDS_MANAGE);
   if (sub === 'setup') return cmdRecordingSetup(ctx, o);
-  if (sub === 'voice-channel') return cmdRecordingVoiceChannel(ctx, o);
   if (sub === 'list') return cmdRecordingList(ctx);
   if (sub === 'delete') return cmdRecordingDelete(ctx, o);
-  return fail('Use `/recording setup`, `/recording voice-channel`, `/recording list` or `/recording delete`.');
+  return fail('Use `/recording setup`, `/recording list` or `/recording delete`.');
 }
 
 async function cmdRecordingSetup(ctx, o) {
@@ -155,19 +157,42 @@ async function cmdRecordingSetup(ctx, o) {
   const isDefault = nameKey(typed) === DEFAULT_SETUP_KEY;
   const name = isDefault ? DEFAULT_SETUP_NAME : typed;
 
-  const settingsChanging = o.save !== undefined || o.post !== undefined;
+  // post, glossary, language and timezone apply to the whole server, so they are only accepted on the Default setup. (Saving is always on.)
+  const clearGlossary = o.clear !== undefined && String(o.clear) === 'glossary';
+  const clearZone = o.clear !== undefined && String(o.clear) === 'timezone';
+  const settingsChanging = o.post !== undefined || o.glossary !== undefined || o.language !== undefined || o.timezone !== undefined || clearGlossary || clearZone;
   if (settingsChanging && !isDefault) {
-    return fail('`save` and `post` apply to the whole server, so they are set on the Default setup: `/recording setup name:Default save:… post:…`. Nothing was saved.');
+    return fail('`post`, `glossary`, `language` and `timezone` apply to the whole server, so they are set on the Default setup: `/recording setup name:Default …`. Nothing was saved.');
   }
+  if (clearGlossary && o.glossary !== undefined) return fail('Pick either `glossary` or `clear:glossary`, not both.');
+  if (clearZone && o.timezone !== undefined) return fail('Pick either `timezone` or `clear:timezone`, not both.');
   const settings = await getTranscriptSettings(db, guildId);
-  const nextSettings = { save: o.save === undefined ? settings.save : Boolean(o.save), post: o.post === undefined ? settings.post : Boolean(o.post) };
-  if (!nextSettings.save && !nextSettings.post) {
-    return fail('Saving and posting cannot both be off: every transcript and summary would be thrown away. Leave at least one on.');
+  const language = o.language !== undefined ? String(o.language).trim().toLowerCase() : settings.language;
+  if (!LANGUAGE_RE.test(language)) return fail('`language` must be a 2 or 3 letter code such as `en`, `es` or `fr`.');
+  const glossary = clearGlossary ? '' : o.glossary !== undefined ? tidy(o.glossary) : settings.glossary;
+  if (glossary.length > MAX_GLOSSARY) return fail(`\`glossary\` is too long (max ${MAX_GLOSSARY} characters).`);
+  let timezone = clearZone ? null : settings.timezone ?? null;
+  if (o.timezone !== undefined) {
+    timezone = canonicalTimeZone(String(o.timezone));
+    if (!timezone) return fail(`I don't recognise the time zone \`${tidy(o.timezone).slice(0, 64)}\`. Try something like \`Asia/Karachi\` (use the autocomplete list). Nothing was saved.`);
   }
+  const nextSettings = {
+    save: true,
+    post: o.post === undefined ? settings.post : Boolean(o.post),
+    glossary,
+    language,
+    timezone,
+  };
 
   const existing = await getNamedSetup(db, guildId, name);
   const def = await getDefaultSetup(db, guildId);
-  const namedChanging = ['private_channel', 'summary_channel', 'link_channel', 'audio', 'clear'].some((k) => o[k] !== undefined);
+  const namedChanging = ['private_channel', 'summary_channel'].some((k) => o[k] !== undefined) || (o.clear !== undefined && !clearGlossary && !clearZone);
+  if (isDefault && namedChanging) {
+    return fail(
+      "The Default setup has no channels: it sends the transcript file, the summary and its link privately to the person who started the recording (for a scheduled meeting: the meeting's creator). " +
+        'To post in channels, make a named setup (`/recording setup name:<name> private_channel:…`) and pick it for the meeting with `recording_setup:`. Nothing was saved.',
+    );
+  }
   const settingsText = (s) => (isDefault ? `\n${describeSettings(s)}` : postingOffNote(s));
   if (!namedChanging && !settingsChanging && (existing || isDefault)) {
     return reply(describeSetup(existing ?? def, def) + settingsText(settings) + '\nChange it by adding options to this command.', { ephemeral: true });
@@ -183,13 +208,13 @@ async function cmdRecordingSetup(ctx, o) {
   const next = {
     private_channel_id: existing?.private_channel_id ?? null,
     summary_channel_id: existing?.summary_channel_id ?? null,
-    link_channel_id: existing?.link_channel_id ?? null,
-    audio: existing?.audio ?? 0,
+    link_channel_id: null, // no longer an option: no "recording is ready" link is posted
+    audio: 0, // no longer an option: audio is never posted
   };
-  if (o.clear !== undefined) {
+  if (o.clear !== undefined && !clearGlossary && !clearZone) {
     const which = String(o.clear);
     const cleared = which === 'all' ? FIELDS : FIELDS.filter(([opt]) => opt === which);
-    if (!cleared.length) return fail('`clear` must be private_channel, summary_channel, link_channel or all.');
+    if (!cleared.length) return fail('`clear` must be private_channel, summary_channel, all, glossary or timezone.');
     for (const [opt, col] of cleared) {
       if (o[opt] !== undefined) return fail(`Pick either \`${opt}\` or \`clear:${which}\`, not both.`);
       next[col] = null;
@@ -203,12 +228,6 @@ async function cmdRecordingSetup(ctx, o) {
     if (id !== existing?.[col]) fresh.push([opt, col, id]);
     next[col] = id;
   }
-  if (o.audio !== undefined) next.audio = o.audio ? 1 : 0;
-  // Audio is private: it only ever goes to a channel an admin named as private (this setup's, or the Default's it inherits).
-  const effectivePrivate = next.private_channel_id || (!isDefault && def.private_channel_id) || null;
-  if (next.audio && !effectivePrivate) {
-    return fail('`audio:True` needs a private channel: audio is only ever posted in a channel named as private. Add `private_channel`.');
-  }
 
   const save = async (warnings = []) => {
     const r = await saveNamedSetup(
@@ -220,7 +239,7 @@ async function cmdRecordingSetup(ctx, o) {
     const saved = { ...next, name, name_key: nameKey(name) };
     const use = isDefault
       ? '`/start-recording` and meetings that pick no recording setup (or one that no longer exists) use this one.'
-      : `Pick it for a meeting with \`recording_setup:${name}\` on \`/new-meeting\` (the location must be a Discord voice channel link). Blank channels come from the Default setup.`;
+      : `Pick it for a meeting with \`recording_setup:${name}\` on \`/new-meeting\` (the location must be a Discord voice channel link). With no private channel, the transcript goes to the meeting's channel.`;
     return `${r.updated ? 'Updated' : 'Saved'} the recording setup.\n${describeSetup(saved, isDefault ? null : def)}${warnings.map((w) => `\nWarning: ${w}`).join('')}${settingsText(nextSettings)}\n${use}`;
   };
   if (!fresh.length) return reply(await save(), { ephemeral: true });
@@ -232,16 +251,15 @@ async function cmdRecordingSetup(ctx, o) {
     const warnings = [];
     fresh.forEach(([opt, , id], i) => {
       if (opt === 'private_channel' && !got[i].channel.hiddenFromEveryone) {
-        warnings.push(`<#${id}> does not hide itself from @everyone, so it may not be private. Transcripts${next.audio ? ' and audio' : ''} will be posted there.`);
+        warnings.push(`<#${id}> does not hide itself from @everyone, so it may not be private. Transcripts will be posted there.`);
       }
     });
     // Prove the bot can post in each new channel. Private first, the most public last: if one fails, nothing is saved.
     const announce = {
-      private_channel: [`View Channel, Send Messages, Attach Files and Read Message History`, `Transcripts${next.audio ? ' and audio' : ''} of meetings that use the **${plainName(name)}** recording setup will be posted in this channel.`],
+      private_channel: [`View Channel, Send Messages, Attach Files and Read Message History`, `Transcripts of meetings that use the **${plainName(name)}** recording setup will be posted in this channel.`],
       summary_channel: ['View Channel and Send Messages', `Summaries of meetings that use the **${plainName(name)}** recording setup will be posted in this channel.`],
-      link_channel: ['View Channel and Send Messages', `A link will be posted here when a recording of a meeting that uses the **${plainName(name)}** recording setup is ready (only people who can see its transcript channel can open it).`],
     };
-    const order = ['private_channel', 'summary_channel', 'link_channel'];
+    const order = ['private_channel', 'summary_channel'];
     for (const [opt, , id] of [...fresh].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))) {
       const [wants, content] = announce[opt];
       const sent = await discord.postMessage(id, { content, allowedMentions: { parse: [] } });
@@ -251,9 +269,8 @@ async function cmdRecordingSetup(ctx, o) {
   });
 }
 
-// Discord rejects messages over 2000 characters: the setups get most of the room, the voice channels the rest.
-const LIST_SETUPS_BUDGET = 1150;
-const LIST_TOTAL_BUDGET = 1850;
+// Discord rejects messages over 2000 characters: the setups get most of the room, the server settings the rest.
+const LIST_SETUPS_BUDGET = 1450;
 
 async function cmdRecordingList(ctx) {
   const { db, guildId } = ctx;
@@ -274,30 +291,25 @@ async function cmdRecordingList(ctx) {
     `**Recording setups**\n${shown.join('\n\n')}` +
     (more ? `\n…and ${more} more. Use \`/recording setup name:<name>\` to see one.` : '') +
     (others.length ? '' : '\nNo named setups yet: every recording uses the Default. Add one with `/recording setup`.');
-  const settingsPart = `\n\n**Whole server** (change on \`/recording setup name:Default\`): save **${onOff(settings.save)}**, post **${onOff(settings.post)}**.`;
-  const vc = await voiceChannelLines(db, guildId, Math.max(200, LIST_TOTAL_BUDGET - setupsPart.length - settingsPart.length - 60));
-  const vcPart = vc.total
-    ? `\n\n**Voice channels that may be recorded**\n${vc.shown.join('\n')}` + (vc.more ? `\n…and ${vc.more} more. Use \`/recording voice-channel voice_channel:<channel>\` to see one.` : '')
-    : '\n\n**Voice channels that may be recorded**\nNone yet. Allow one with `/recording voice-channel`.';
-  return reply(setupsPart + settingsPart + vcPart, { ephemeral: true });
+  const glossary = settings.glossary ? (settings.glossary.length > 200 ? `${settings.glossary.slice(0, 197)}...` : settings.glossary) : 'none';
+  const settingsPart =
+    `\n\n**Whole server** (change on \`/recording setup name:Default\`): post **${onOff(settings.post)}**, ` +
+    `language **${settings.language}**, glossary: ${glossary}.` +
+    '\nAny voice channel the bot may join can be recorded: choose which ones in Discord (the bot\'s **View Channel** and **Connect** permissions).';
+  return reply(setupsPart + settingsPart, { ephemeral: true });
 }
 
 async function cmdRecordingDelete(ctx, o) {
   const { db, guildId } = ctx;
-  const hasName = o.name !== undefined && tidy(o.name) !== '';
-  const hasVoice = o.voice_channel !== undefined;
-  if (hasName === hasVoice) {
-    return fail('Give one of these: `name` (a recording setup to delete) or `voice_channel` (a voice channel that may no longer be recorded).');
-  }
-  if (hasVoice) return removeVoiceChannel(ctx, o.voice_channel);
   const name = tidy(o.name);
+  if (!name) return fail('Give the `name` of the recording setup to delete.');
   const s = await getNamedSetup(db, guildId, name);
   if (!s) {
     return fail(isDefaultChoice(name) ? 'The Default setup has nothing saved, so there is nothing to delete.' : `There is no recording setup called **${plainName(name)}**. See \`/recording list\`.`);
   }
   await deleteNamedSetup(db, guildId, s.name);
   if (s.name_key === DEFAULT_SETUP_KEY) {
-    return reply('Deleted the saved Default setup. Recordings that use the Default now go to the channel where they are started (the save and post switches are kept).', { ephemeral: true });
+    return reply('Deleted the saved Default setup. Nothing changes: the Default always sends recordings privately (the server-wide post, glossary, language and time zone are kept).', { ephemeral: true });
   }
   const users = await countSetupUsers(db, guildId, s.name);
   const who = users.meetings || users.presets

@@ -50,7 +50,7 @@ test('every prompt carries the glossary spellings (correct spelling only) and th
 test('the leave-out list (side chat, resumes, anything private) is in every prompt that sees the transcript or the drafts', () => {
   for (const [name, build] of Object.entries(ALL)) {
     const p = build();
-    assert.match(p, /small talk, hobbies and TV, job applications, resumes and career advice, personal favours between attendees, and anything someone asked to keep private/, name);
+    assert.match(p, /small talk, hobbies and TV, job applications, job and freelance platforms, resumes and career advice, personal favours between attendees \(such as one person checking a website or an account for another\), and anything someone asked to keep private/, name);
   }
   assert.match(PURPOSE, /Leave out completely, even when they take many minutes/);
   assert.match(PURPOSE, /These notes are shared with the team/);
@@ -73,9 +73,23 @@ test('the final-notes prompts: specific bullets, names, the format with one "Nex
   assert.match(FINAL_FORMAT, /2 to 5 topic sections; never repeat a point in two sections\. Topic bullets have NO timestamps\./);
   assert.match(FINAL_FORMAT, /\*\*Next steps\*\*\n- Owner: task, with the detail and due date needed to act on it \[hh:mm:ss\]/);
   assert.match(FINAL_FORMAT, /ONE timestamp in the form \[hh:mm:ss\] \(for example \[00:34:18\]; never a range, never \[mm:ss\]\)/);
-  assert.match(FINAL_FORMAT, /never turn a topic into a task nobody took on\. At most 10 next steps/);
+  assert.match(FINAL_FORMAT, /never turn a topic into a task nobody took on\./);
+  assert.match(FINAL_FORMAT, /At most 10 next steps/);
+  assert.match(FINAL_FORMAT, /Never use generic words such as progress, update, discussion, sync or meeting in the title/);
+  assert.match(FINAL_FORMAT, /A decision that people argued about gets its own section named after the decision/);
+  assert.match(FINAL_FORMAT, /the proposal, the reasons for it, the objections, any alternative, and what is still needed to decide/);
+  assert.match(FINAL_FORMAT, /a code review someone said they would do once the work is ready \(for example once it is set to In Review\), and state that condition/);
+  assert.match(FINAL_FORMAT, /One task shared by several people is ONE line/);
+  assert.match(FINAL_FORMAT, /Joining or attending a meeting is never a next step: write an agreed next meeting as a topic bullet/);
+  assert.match(FINAL_FORMAT, /leave out a meeting that was only floated; booking or arranging a meeting can be a next step/);
+  assert.match(FINAL_FORMAT, /every task that belongs to the leave-out list above \(a favour, a job application\)/);
+  assert.match(FINAL_FORMAT, /the calendar above is for converting words people said, never a source of due dates/);
+  assert.match(PURPOSE, /job and freelance platforms/);
+  assert.match(draftMergeSystem(), /belongs to this leave-out list, next steps included/);
+  assert.match(SPECIFIC, /include the cause or reason that was given/);
+  assert.match(SPECIFIC, /Keep the time zones people mention and the time zone of any deadline/);
   assert.match(FINAL_FORMAT, /"Unassigned"/);
-  assert.match(FINAL_FORMAT, /Add a due date only if one was said/);
+  assert.match(FINAL_FORMAT, /Add a due date only if someone said one for THAT task/);
   assert.match(FINAL_FORMAT, /"None recorded"/);
   assert.match(FINAL_FORMAT, /No other sections\. Keep the whole answer under 450 words\./);
   assert.ok(!/\*\*(Decisions|Open questions|Action items)\*\*/.test(FINAL_FORMAT), 'the old fixed sections are gone');
@@ -113,7 +127,12 @@ test('the example: invented names, the real format, no timestamps on topic bulle
   const [topics, steps] = notes.split('**Next steps**');
   for (const l of topics.split('\n').filter((x) => /^\s*- /.test(x))) assert.ok(!/\[\d\d:\d\d:\d\d\]/.test(l), l);
   for (const l of steps.split('\n').filter((x) => /^\s*- /.test(x))) assert.match(l, /\[\d\d:\d\d:\d\d\]$/, l);
-  assert.match(notes, /Pending: a browser preview, which Raj wants; waits on Lena's talk with Raj/, 'a decision that waits on someone');
+  assert.match(notes, /\*\*Preview: in the browser or on the server\*\*\n- Proposal \(Raj, reported by Omar Haddad\)/, 'an argued decision gets its own section');
+  assert.match(notes, /- Objection \(Lena\): .*\n- Alternative \(Omar Haddad\): .*\n- To decide: how often people preview; Lena to ask Raj/, 'objection, alternative and what is needed to decide');
+  assert.match(notes, /\n  - Audio breaks below 0\.5x, so audio is capped/, 'a reason as a sub-bullet');
+  assert.match(notes, /Lena: review speed per segment once Oz sets it to In Review \[00:04:35\]/, 'a review that waits on a condition');
+  assert.match(notes, /needed to choose between a browser and a server preview/, 'what a task is for');
+  assert.ok(!/progress|update|discussion|sync|meeting/i.test(lines[0]), 'a concrete title');
   assert.match(notes, /\*\*Oz \(Omar Haddad\): speed per segment\*\*/, 'a nickname matched to its speaker');
   assert.match(notes, /before Thursday 10 March/, 'a weekday turned into a date');
   assert.ok(!/football|last night|three nil/i.test(notes), 'the side chat is not in the notes');

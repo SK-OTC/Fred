@@ -9,7 +9,7 @@ const T0 = Date.UTC(2026, 10, 17, 12, 0, 0) / 1000;
 const START = T0 + 3600;
 const GUILD = '222222222222222222';
 const VC = '111111111111111111';
-const VC_NO_SETUP = '555555555555555555';
+const VC_NO_SETUP = '555555555555555555'; // a voice channel nobody set up: recorded all the same (there is no allowlist)
 const TEXT = '333333333333333333';
 const MEETING_CHANNEL = '999999999999999999';
 const link = (guild = GUILD, channel = VC) => `https://discord.com/channels/${guild}/${channel}`;
@@ -27,12 +27,8 @@ function fakeRecorder(result = { ok: true }) {
   return { calls, async dispatch(i) { calls.push(i); return result; } };
 }
 
-function setup({ recorder = fakeRecorder(), withSetup = [VC, '666666666666666666', '777777777777777777', TEXT] } = {}) {
+function setup({ recorder = fakeRecorder() } = {}) {
   const db = createTestDb();
-  for (const vc of withSetup) {
-    const g = channels[vc]?.guildId ?? GUILD;
-    db.sql(`INSERT INTO recording_setups (voice_channel_id, guild_id, name, created_by, created_at, updated_at) VALUES ('${vc}', '${g}', 'T', 'a', ${T0}, ${T0})`);
-  }
   const discord = createFakeDiscord([], { channels });
   const tick = (nowSec, rec = recorder) => runDueJobs({ db, discord, nowSec, recorder: rec });
   return { db, discord, recorder, tick };
@@ -71,13 +67,12 @@ test('other kinds of location do nothing, and the start message still goes out',
   }
 });
 
-test('refused when: another server, not allowed with /recording voice-channel, not a voice channel, a stage channel, or the bot cannot see it', async () => {
+test('refused when: another server, not a voice channel, a stage channel, or the bot cannot see it', async () => {
   const cases = [
     [link('888888888888888888', '666666666666666666'), /another server/],
-    [link(GUILD, VC_NO_SETUP), /not allowed with \/recording voice-channel/],
     [link(GUILD, TEXT), /not a voice channel/],
     [link(GUILD, '777777777777777777'), /not a voice channel/],
-    [link(GUILD, '121212121212121212'), /not allowed with \/recording voice-channel/], // unknown channel: stops at the setup gate, never reaching Discord
+    [link(GUILD, '121212121212121212'), /cannot see that channel/], // a channel Discord does not show the bot
   ];
   for (const [location, why] of cases) {
     const t = setup();
@@ -88,11 +83,12 @@ test('refused when: another server, not allowed with /recording voice-channel, n
     assert.equal(t.recorder.calls.length, 0);
     assert.equal(sessions(t.db).length, 0);
   }
-  // a set-up channel the bot cannot see
-  const hidden = setup({ withSetup: ['121212121212121212'] });
-  const m = await seed(hidden.db, { location: link(GUILD, '121212121212121212') });
-  const r = await autoRecord({ db: hidden.db, discord: hidden.discord, recorder: hidden.recorder, meeting: m, fireAt: START, nowSec: START });
-  assert.match(r.reason, /cannot see that channel/);
+  // a voice channel nobody ever set up is recorded: Discord's permissions are the only gate
+  const open = setup();
+  const m = await seed(open.db, { location: link(GUILD, VC_NO_SETUP) });
+  const r = await autoRecord({ db: open.db, discord: open.discord, recorder: open.recorder, meeting: m, fireAt: START, nowSec: START });
+  assert.equal(r.started, true);
+  assert.equal(open.recorder.calls[0].channel_id, VC_NO_SETUP);
 });
 
 test('the bot is not sent in again: not when that channel is already being recorded, not when it is recording elsewhere in the server', async () => {
@@ -103,7 +99,7 @@ test('the bot is not sent in again: not when that channel is already being recor
   assert.match(r1.reason, /already being recorded/);
   assert.equal(same.recorder.calls.length, 0);
 
-  const elsewhere = setup({ withSetup: [VC, VC_NO_SETUP] });
+  const elsewhere = setup();
   elsewhere.db.sql(`INSERT INTO recording_sessions (id, voice_channel_id, guild_id, started_by, status, created_at, updated_at) VALUES ('live87654321', '${VC_NO_SETUP}', '${GUILD}', 'u9', 'starting', ${START - 60}, ${START - 60})`);
   const m2 = await seed(elsewhere.db);
   const r2 = await autoRecord({ db: elsewhere.db, discord: elsewhere.discord, recorder: elsewhere.recorder, meeting: m2, fireAt: START, nowSec: START });

@@ -57,20 +57,22 @@ test('only /recording has subcommands', () => {
     const hasSubs = (c.options ?? []).some((o) => o.type === 1);
     assert.equal(hasSubs, c.name === 'recording', c.name);
   }
-  assert.deepEqual(optionNames('recording'), ['setup', 'voice-channel', 'list', 'delete']);
+  assert.deepEqual(optionNames('recording'), ['setup', 'list', 'delete'], 'no voice-channel: Discord permissions decide which channels the bot can join');
   const sub = (n) => byName('recording').options.find((o) => o.name === n);
   const setup = sub('setup');
-  assert.deepEqual(setup.options.map((o) => o.name), ['name', 'private_channel', 'summary_channel', 'link_channel', 'audio', 'clear', 'save', 'post']);
-  for (const n of ['private_channel', 'summary_channel', 'link_channel']) assert.deepEqual(setup.options.find((o) => o.name === n).channel_types, [0, 5], n);
-  for (const n of ['save', 'post']) assert.equal(setup.options.find((o) => o.name === n).type, 5, n);
-  const vc = sub('voice-channel');
-  assert.deepEqual(vc.options.map((o) => o.name), ['voice_channel', 'name', 'backup_channel', 'language', 'glossary', 'clear']);
-  assert.ok(!vc.options.some((o) => o.name === 'transcript_channel'), 'the per-voice-channel transcript channel was dropped');
-  assert.deepEqual(vc.options.find((o) => o.name === 'clear').choices.map((c) => c.value), ['backup_channel', 'glossary']);
+  assert.deepEqual(setup.options.map((o) => o.name), ['name', 'private_channel', 'summary_channel', 'clear', 'post', 'glossary', 'language', 'timezone'], 'no save (always on), audio (never posted) or link_channel');
+  for (const n of ['private_channel', 'summary_channel']) assert.deepEqual(setup.options.find((o) => o.name === n).channel_types, [0, 5], n);
+  assert.equal(setup.options.find((o) => o.name === 'post').type, 5);
+  for (const [n, max] of [['glossary', 500], ['language', 3]]) {
+    const o = setup.options.find((x) => x.name === n);
+    assert.equal(o.type, 3, n);
+    assert.equal(o.max_length, max, n);
+    assert.match(o.description, /^Default only, whole server/, n);
+  }
+  assert.deepEqual(setup.options.find((o) => o.name === 'clear').choices.map((c) => c.value), ['private_channel', 'summary_channel', 'all', 'glossary', 'timezone']);
   assert.deepEqual(sub('list').options ?? [], []);
   const del = sub('delete');
-  assert.deepEqual(del.options.map((o) => [o.name, !!o.required]), [['name', false], ['voice_channel', false]]);
-  assert.deepEqual(del.options.find((o) => o.name === 'voice_channel').channel_types, [2]);
+  assert.deepEqual(del.options.map((o) => [o.name, !!o.required]), [['name', true]], 'delete only deletes a recording setup now');
 });
 
 test('recording_setup is on /new-meeting, /update-meeting and /add-update-preset, as an autocompleted name', () => {
@@ -93,7 +95,7 @@ test('every option the handlers read exists in the definitions', () => {
   for (const n of ['name', 'time', 'channel', 'location', 'reminder', 'timezone', 'repeat', 'ping', 'duration', 'team', 'calendar', 'meet']) {
     assert.ok(optionNames('add-update-preset').includes(n), `add-update-preset.${n}`);
   }
-  assert.deepEqual(optionNames('cancel-meeting'), ['name']);
+  assert.deepEqual(optionNames('cancel-meeting'), ['name', 'apply_to']);
   assert.deepEqual(optionNames('delete-preset'), ['name']);
   assert.deepEqual(optionNames('add-team'), ['team', 'emails']);
   assert.deepEqual(optionNames('remove-team-member'), ['team', 'emails', 'all']);

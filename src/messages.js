@@ -2,6 +2,7 @@
 // them in their own timezone.
 import { hyperlink } from './discord-links.js';
 import { discordTimestamp as ts, formatLocal } from './time.js';
+import { repeatLabel } from './repeat.js';
 
 // A meeting or preset can ping several roles; role_id holds their ids separated by commas.
 export const roleIds = (m) => (m.role_id ? String(m.role_id).split(',').filter(Boolean) : []);
@@ -34,7 +35,7 @@ export function confirmationText(m, { header = 'Meeting scheduled', extraLines =
   if (m.location) lines.push(`Where: ${m.location}`);
   lines.push(`Duration: ${formatReminder(m.duration_min ?? 60)}`);
   lines.push(reminderLine(m.reminder_minutes));
-  if (m.repeat === 'weekly') lines.push('Repeats: weekly');
+  if (repeatLabel(m.repeat)) lines.push(`Repeats: ${repeatLabel(m.repeat)}`);
   if (m.role_id) lines.push(`Pings: ${formatRoles(m)}`);
   lines.push(`Channel: <#${m.channel_id}>`);
   lines.push(...extraLines);
@@ -57,7 +58,7 @@ export function presetText(p, { header = 'Preset', teamName = null } = {}) {
   lines.push(p.default_time ? `Usual time: ${p.default_time}` : 'Usual time: not set (give a time when scheduling)');
   if (p.location) lines.push(`Where: ${p.location}`);
   lines.push(reminderLine(p.reminder_minutes));
-  if (p.repeat === 'weekly') lines.push('Repeats: weekly');
+  if (repeatLabel(p.repeat)) lines.push(`Repeats: ${repeatLabel(p.repeat)}`);
   if (p.role_id) lines.push(`Pings: ${formatRoles(p)}`);
   lines.push(`Channel: ${p.channel_id ? `<#${p.channel_id}>` : 'wherever you schedule it'}`);
   lines.push(`Duration: ${p.duration_min ? formatReminder(p.duration_min) : '1 h (default)'}`);
@@ -99,8 +100,6 @@ export function recordingStatusLine(r) {
       return r.alreadyStatus === 'failed'
         ? '⚠️ Not recorded: the recorder could not be started.'
         : `🔴 Recording: this meeting's recording in ${vc} has already been started${setup}.`;
-    case 'no_setup':
-      return `⚠️ Not recorded: ${vc} is not set up for recording. A server admin can allow it with \`/recording voice-channel\`.`;
     case 'other_server':
       return '⚠️ Not recorded: the location links to a channel in another server.';
     case 'busy_channel':
@@ -122,6 +121,16 @@ export function recordingStatusLine(r) {
 
 export function cancelText(m) {
   return `Cancelled: **${m.name}** (was ${ts(m.start_at, 'F')}).`;
+}
+
+/** /cancel-meeting apply_to:next. `m` is the meeting as it is now (start_at = the meeting after the skipped one). */
+export function skipText(m, { skipped, calendar = null }) {
+  const lines = [
+    `Cancelled only the next **${m.name}** (${ts(skipped, 'F')}). The series goes on: the next meeting is ${ts(m.start_at, 'F')} (${ts(m.start_at, 'R')}).`,
+  ];
+  if (calendar === 'occurrence') lines.push("Calendar: only that meeting will be cancelled in Google Calendar shortly (guests get Google's cancellation email for it).");
+  if (calendar === 'pending') lines.push('Calendar: the Google event has not been created yet; it will start from the next meeting.');
+  return lines.join('\n');
 }
 
 // ---------- Google Calendar ----------
@@ -154,6 +163,8 @@ export function calendarCreatedNote(m, { account, teamName, guestCount, meetRequ
 }
 
 const ACTION_FAILED = {
+  move_instance: 'move the next meeting on Google Calendar for',
+  cancel_instance: 'cancel the skipped meeting on Google Calendar for',
   create: 'add it to Google Calendar',
   update: 'update it on Google Calendar',
   cancel: 'remove it from Google Calendar',
@@ -167,6 +178,8 @@ export function calendarFailureNote(m, { action, error, attempts }) {
     `Reason: ${error}\n` +
     (m.status === 'cancelled'
       ? 'The Discord meeting is cancelled, but its Google event may still exist. Delete it in Google Calendar if so.'
+      : action === 'cancel_instance' && m.gcal_skip_start_at
+      ? `In Discord that meeting is skipped, but Google Calendar may still show it on ${ts(m.gcal_skip_start_at, 'F')}. Delete that one occurrence in Google Calendar if so.`
       : 'The Discord meeting and its reminders are not affected. Fix the problem, then change the meeting (for example update its location) to try again.')
   );
 }

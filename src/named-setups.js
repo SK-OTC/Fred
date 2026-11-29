@@ -101,7 +101,7 @@ export async function getDefaultSetup(db, guildId) {
 /**
  * A named setup with its blank channels filled in from the Default setup. A setup that names only a summary channel therefore
  * keeps the Default's private channel for the transcript: a blank field never sends private content somewhere less private than
- * the Default would. `audio` is the setup's own choice (it is not inherited).
+ * the Default would. (The old `audio` column is no longer used: audio is never posted.)
  */
 export function withDefaults(setup, def) {
   if (!setup || setup.name_key === DEFAULT_SETUP_KEY) return setup;
@@ -131,8 +131,8 @@ export function sessionRouting(setup) {
     setupName: setup?.name ?? DEFAULT_SETUP_NAME,
     privateChannelId: setup?.private_channel_id ?? null,
     summaryChannelId: setup?.summary_channel_id ?? null,
-    linkChannelId: setup?.link_channel_id ?? null,
+    linkChannelId: null, // the link_channel option was removed (2026-11-26, migration 0020): no "recording is ready" link is posted
     // Audio only ever goes to a channel the admin named as private for this setup (never to a fallback channel).
-    audioChannelId: setup?.audio && setup?.private_channel_id ? setup.private_channel_id : null,
+    audioChannelId: null, // the audio option was removed (2026-11-25, migration 0020): recordings from Discord never post the audio
   };
 }

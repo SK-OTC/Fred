@@ -1,10 +1,13 @@
+// /recording (admin settings) without a voice channel allowlist: the bot records any voice channel Discord lets it join, and the
+// glossary and language are whole-server settings on /recording setup name:Default. Also the config endpoint the recorder calls,
+// the recorder's side of it, and the Discord channel lookup.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/index.js';
 import { handleInteraction } from '../src/commands.js';
 import { COMMANDS } from '../src/definitions.js';
 import { createDiscordClient } from '../src/discord.js';
-import { saveRecordingSetup, getRecordingSetup, MAX_SETUPS_PER_GUILD } from '../src/recording-store.js';
+import { getTranscriptSettings } from '../src/recording-store.js';
 import { saveNamedSetup } from '../src/named-setups.js';
 import { createFakeDiscord, createTestDb } from './helpers/d1.js';
 import { parseSessionConfig } from '../recorder/config.mjs';
@@ -54,303 +57,156 @@ const rec = (sub, opts = {}, who = {}) => {
   i.data.options = [{ name: sub, type: 1, options: optionsOf(opts) }];
   return i;
 };
-const allow = (opts, who) => rec('voice-channel', opts, who);
 const isPrivate = (r) => (r.data.flags & 64) === 64;
-const rows = (db) => db.sql('SELECT * FROM recording_setups ORDER BY voice_channel_id');
-const SETUP = { voice_channel: VC };
+const named = (db) => db.sql('SELECT COUNT(*) AS n FROM named_recording_setups')[0].n;
 
-// ---------- /recording voice-channel ----------
-
-test('voice-channel: saves the settings, checks the channels, proves the backup channel with a real message', async () => {
-  const t = setup();
-  const r = await t.run(allow({ ...SETUP, backup_channel: BAK, name: 'Design team', language: 'ES', glossary: 'LiteCut,  CapCut\n' }));
-  assert.ok(isPrivate(r));
-  assert.match(r.data.content, /Allowed recording in/);
-  assert.match(r.data.content, new RegExp(`backup <#${BAK}>`));
-  assert.match(r.data.content, /\/recording setup name:Default/, 'says where transcripts are decided now');
-  const [s] = rows(t.db);
-  assert.deepEqual(
-    { v: s.voice_channel_id, g: s.guild_id, n: s.name, t: s.transcript_channel_id, b: s.backup_channel_id, gl: s.glossary, l: s.language, by: s.created_by },
-    { v: VC, g: GUILD, n: 'Design team', t: null, b: BAK, gl: 'LiteCut, CapCut', l: 'es', by: ADMIN },
-  );
-  // only the backup channel gets a message (there is no per-voice-channel transcript channel any more), with no mentions allowed
-  assert.deepEqual(t.discord.posts.map((p) => p.channelId), [BAK]);
-  assert.ok(t.discord.posts.every((p) => JSON.stringify(p.allowedMentions) === '{"parse":[]}'));
-  assert.match(t.discord.posts[0].content, new RegExp(`<#${VC}>`));
-});
-
-test('voice-channel: defaults are the voice channel name, English, no backup, no glossary; nothing is posted', async () => {
-  const t = setup();
-  await t.run(allow(SETUP));
-  const [s] = rows(t.db);
-  assert.deepEqual({ n: s.name, b: s.backup_channel_id, gl: s.glossary, l: s.language }, { n: 'Design Sync', b: null, gl: '', l: 'en' });
-  assert.equal(t.discord.posts.length, 0);
-});
+// ---------- who may use /recording ----------
 
 test('/recording: only people with Manage Server (or Administrator) can use any of its subcommands', async () => {
   const t = setup();
-  for (const [sub, opts] of [['voice-channel', SETUP], ['setup', { name: 'Default', post: false }], ['list', {}], ['delete', { voice_channel: VC }]]) {
+  for (const [sub, opts] of [['setup', { name: 'Default', post: false }], ['setup', { name: 'Default', glossary: 'X' }], ['list', {}], ['delete', { name: 'Sales' }]]) {
     const denied = await t.run(rec(sub, opts, { user: MEMBER, perms: '0' }));
     assert.ok(isPrivate(denied));
     assert.match(denied.data.content, /Manage Server/, sub);
     const other = await t.run(rec(sub, opts, { user: MEMBER, perms: String(0x400) })); // View Channel only
     assert.match(other.data.content, /Manage Server/, sub);
   }
-  assert.equal(rows(t.db).length, 0);
   assert.equal(t.db.sql('SELECT COUNT(*) AS n FROM transcript_settings')[0].n, 0);
   assert.equal(t.discord.posts.length, 0);
-  assert.doesNotMatch((await t.run(allow(SETUP, { perms: String(0x8) }))).data.content, /Manage Server/); // Administrator
+  assert.doesNotMatch((await t.run(rec('list', {}, { perms: String(0x8) }))).data.content, /Manage Server/); // Administrator
 });
 
-test('voice-channel: running it again changes only what is given and keeps the original creator and date', async () => {
+test('/recording voice-channel is gone: an old command name gets the list of what exists', async () => {
   const t = setup();
-  await t.run(allow({ ...SETUP, backup_channel: BAK, glossary: 'one', language: 'fr' }, { user: ADMIN }));
-  const first = rows(t.db)[0];
-  const later = (i) => handleInteraction(i, { db: t.db, discord: t.discord, nowSec: NOW + 500 });
-  const r = await later(allow({ voice_channel: VC, name: 'Renamed' }, { user: MEMBER, perms: MANAGE }));
-  assert.equal(r.type, 4, 'no new channel to check, so it answers at once');
-  assert.match(r.data.content, /Updated recording in/);
-  const [s] = rows(t.db);
-  assert.equal(rows(t.db).length, 1);
-  assert.deepEqual({ n: s.name, b: s.backup_channel_id, gl: s.glossary, l: s.language }, { n: 'Renamed', b: BAK, gl: 'one', l: 'fr' }); // the rest is kept
-  assert.equal(s.created_by, ADMIN);
-  assert.equal(s.created_at, first.created_at);
-  assert.equal(s.updated_at, NOW + 500);
-  // changing the language keeps the glossary and the backup channel, and the name
-  await later(allow({ voice_channel: VC, language: 'de' }));
-  assert.deepEqual((({ name, backup_channel_id, glossary, language }) => ({ name, backup_channel_id, glossary, language }))(rows(t.db)[0]), { name: 'Renamed', backup_channel_id: BAK, glossary: 'one', language: 'de' });
-  assert.equal(t.discord.posts.length, 1, 'the unchanged backup channel is not posted in again');
+  const r = await t.run(rec('voice-channel', { voice_channel: VC }));
+  assert.match(r.data.content, /Use `\/recording setup`, `\/recording list` or `\/recording delete`\./);
+  assert.equal(t.db.sql('SELECT COUNT(*) AS n FROM recording_setups')[0].n, 0, 'nothing is written to the old table');
 });
 
-test('voice-channel: just the voice channel shows an allowed channel and changes nothing', async () => {
+// ---------- glossary and language: whole server, on the Default setup ----------
+
+test('glossary and language are saved for the whole server on the Default setup, without creating a saved Default', async () => {
   const t = setup();
-  await t.run(allow({ ...SETUP, name: 'Design', glossary: 'Foo' }));
-  const before = rows(t.db)[0];
-  const later = (i) => handleInteraction(i, { db: t.db, discord: t.discord, nowSec: NOW + 900 });
-  const r = await later(allow(SETUP));
+  const r = await t.run(rec('setup', { name: 'Default', glossary: 'LiteCut, CapCut=Cap Cut|Cap cut', language: 'ES' }));
   assert.ok(isPrivate(r));
-  assert.match(r.data.content, /\*\*Design\*\*/);
-  assert.match(r.data.content, /glossary: Foo/);
-  assert.match(r.data.content, /\/recording delete voice_channel:/);
-  assert.deepEqual(rows(t.db)[0], before, 'nothing was rewritten');
+  assert.match(r.data.content, /^Saved\./);
+  assert.match(r.data.content, /• Language \(whole server\): \*\*es\*\*\./);
+  assert.match(r.data.content, /• Glossary \(whole server\): LiteCut, CapCut=Cap Cut\|Cap cut\./);
+  const s = await getTranscriptSettings(t.db, GUILD);
+  assert.deepEqual([s.save, s.post, s.glossary, s.language], [true, true, 'LiteCut, CapCut=Cap Cut|Cap cut', 'es']);
+  assert.equal(named(t.db), 0, 'changing only server settings does not save a Default setup');
+  assert.equal(t.discord.posts.length, 0, 'no channel is involved, so nothing is posted');
+  // another server is untouched
+  assert.equal((await getTranscriptSettings(t.db, OTHER_GUILD)).glossary, '');
 });
 
-test('voice-channel: clear removes the backup channel or the glossary; clear with a value is refused', async () => {
+test('save/post and glossary/language are kept when the other ones change', async () => {
   const t = setup();
-  await t.run(allow({ ...SETUP, backup_channel: BAK, glossary: 'Foo, Bar' }));
-  assert.match((await t.run(allow({ ...SETUP, glossary: 'x', clear: 'glossary' }))).data.content, /either `glossary` or `clear:glossary`, not both/);
-  assert.match((await t.run(allow({ ...SETUP, backup_channel: BAK, clear: 'backup_channel' }))).data.content, /not both/);
-  assert.equal(rows(t.db)[0].glossary, 'Foo, Bar', 'a refused change saves nothing');
-  await t.run(allow({ ...SETUP, clear: 'glossary' }));
-  assert.deepEqual([rows(t.db)[0].glossary, rows(t.db)[0].backup_channel_id], ['', BAK]);
-  const r = await t.run(allow({ ...SETUP, clear: 'backup_channel' }));
-  assert.doesNotMatch(r.data.content, /backup </);
-  assert.equal(rows(t.db)[0].backup_channel_id, null);
-  assert.match((await t.run(allow({ ...SETUP, clear: 'name' }))).data.content, /`clear` must be backup_channel or glossary/);
+  await t.run(rec('setup', { name: 'Default', glossary: 'LiteCut', language: 'fr' }));
+  await t.run(rec('setup', { name: 'Default', post: false }));
+  let s = await getTranscriptSettings(t.db, GUILD);
+  assert.deepEqual([s.post, s.glossary, s.language], [false, 'LiteCut', 'fr'], 'turning post off kept the glossary');
+  await t.run(rec('setup', { name: 'Default', glossary: 'CapCut' }));
+  s = await getTranscriptSettings(t.db, GUILD);
+  assert.deepEqual([s.post, s.glossary, s.language], [false, 'CapCut', 'fr'], 'changing the glossary kept post and language');
+  // a channel on the Default is refused (the Default has no channels), and the language typed with it is not saved either
+  assert.match((await t.run(rec('setup', { name: 'Default', private_channel: TXT, language: 'de' }))).data.content, /The Default setup has no channels/);
+  s = await getTranscriptSettings(t.db, GUILD);
+  assert.deepEqual([s.post, s.glossary, s.language], [false, 'CapCut', 'fr']);
+  assert.equal(named(t.db), 0);
 });
 
-test('voice-channel: input is validated and nothing is saved or posted on a mistake', async () => {
+test('clear:glossary empties it; glossary with clear:glossary is refused; just the name shows everything', async () => {
   const t = setup();
-  const cases = [
-    [{ ...SETUP, backup_channel: VC }, /not the voice channel itself/],
-    [{ ...SETUP, language: 'english' }, /2 or 3 letter code/],
-    [{ ...SETUP, language: 'e' }, /2 or 3 letter code/],
-    [{ ...SETUP, language: 'e1' }, /2 or 3 letter code/],
-    [{ ...SETUP, language: 'en-US' }, /2 or 3 letter code/],
-    [{ ...SETUP, glossary: 'x'.repeat(501) }, /glossary.*too long/],
-    [{ ...SETUP, name: 'n'.repeat(51) }, /name.*too long/],
-    [{ ...SETUP, voice_channel: 'not-an-id' }, /not a valid voice channel/],
-    [{ ...SETUP, backup_channel: '123' }, /backup channel is not valid/],
-  ];
-  for (const [opts, pattern] of cases) {
-    const r = await t.run(allow(opts));
-    assert.ok(isPrivate(r));
-    assert.match(r.data.content, pattern, JSON.stringify(opts).slice(0, 80));
+  await t.run(rec('setup', { name: 'Default', glossary: 'LiteCut' }));
+  assert.match((await t.run(rec('setup', { name: 'Default', glossary: 'X', clear: 'glossary' }))).data.content, /Pick either `glossary` or `clear:glossary`, not both/);
+  assert.equal((await getTranscriptSettings(t.db, GUILD)).glossary, 'LiteCut');
+  await t.run(rec('setup', { name: 'Default', clear: 'glossary' }));
+  assert.equal((await getTranscriptSettings(t.db, GUILD)).glossary, '');
+  const shown = (await t.run(rec('setup', { name: 'Default' }))).data.content;
+  assert.match(shown, /• Language \(whole server\): \*\*en\*\*\./);
+  assert.match(shown, /• Glossary \(whole server\): none\./);
+  assert.match(shown, /• Post \(named setups, whole server\)/);
+  assert.doesNotMatch(shown, /Save \(whole server\)/, 'saving is always on');
+});
+
+test('glossary, language and clear:glossary only on the Default: a named setup refuses them and nothing changes', async () => {
+  const t = setup();
+  await saveNamedSetup(t.db, { guildId: GUILD, name: 'Sales', privateChannelId: TXT, createdBy: ADMIN }, NOW);
+  for (const opts of [{ glossary: 'X' }, { language: 'fr' }, { clear: 'glossary' }]) {
+    const r = await t.run(rec('setup', { name: 'Sales', ...opts }));
+    assert.match(r.data.content, /apply to the whole server, so they are set on the Default setup/, JSON.stringify(opts));
   }
-  assert.equal(rows(t.db).length, 0);
-  assert.equal(t.discord.posts.length, 0);
+  assert.equal(t.db.sql('SELECT COUNT(*) AS n FROM transcript_settings')[0].n, 0);
 });
 
-test('voice-channel: the glossary has control characters removed and spaces collapsed', async () => {
+test('glossary and language are validated; control characters are removed and spaces collapsed', async () => {
   const t = setup();
-  await t.run(allow({ ...SETUP, glossary: 'a\u0000b\u0007,\t\n c   d' }));
-  assert.equal(rows(t.db)[0].glossary, 'a b , c d'); // control characters become spaces, runs of spaces collapse
-});
-
-test('voice-channel: channels the bot cannot see, from another server or of the wrong kind are refused with the reason', async () => {
-  const wrongKind = setup({ channels: { ...goodChannels(), [BAK]: { type: 2, guildId: GUILD, name: 'actually voice' } } });
-  const r = await wrongKind.run(allow({ ...SETUP, backup_channel: BAK }));
-  assert.match(r.data.content, /Nothing was saved/);
-  assert.match(r.data.content, new RegExp(`<#${BAK}> must be a text channel`));
-
-  const elsewhere = setup({ channels: { ...goodChannels(), [BAK]: { type: 0, guildId: OTHER_GUILD, name: 'elsewhere' } } });
-  assert.match((await elsewhere.run(allow({ ...SETUP, backup_channel: BAK }))).data.content, new RegExp(`<#${BAK}> is not in this server`));
-
-  const blind = setup({ channels: { [VC]: goodChannels()[VC] } }); // the bot can see only the voice channel
-  const r2 = await blind.run(allow({ ...SETUP, backup_channel: BAK }));
-  assert.match(r2.data.content, new RegExp(`I can't see <#${BAK}>`));
-  assert.match(r2.data.content, /View Channel/);
-
-  const textAsVoice = setup();
-  assert.match((await textAsVoice.run(allow({ voice_channel: TXT }))).data.content, /must be a voice channel/);
-  const unseenVoice = setup({ channels: {} });
-  assert.match((await unseenVoice.run(allow(SETUP))).data.content, new RegExp(`I can't see <#${VC}>`));
-  for (const x of [wrongKind, elsewhere, blind, textAsVoice, unseenVoice]) {
-    assert.equal(rows(x.db).length, 0);
-    assert.equal(x.discord.posts.length, 0);
+  for (const [opts, why] of [
+    [{ language: 'english' }, /2 or 3 letter code/],
+    [{ language: 'e1' }, /2 or 3 letter code/],
+    [{ glossary: 'x'.repeat(501) }, /too long \(max 500/],
+  ]) {
+    assert.match((await t.run(rec('setup', { name: 'Default', ...opts }))).data.content, why, JSON.stringify(opts).slice(0, 40));
   }
-});
-
-test('voice-channel: a Discord lookup that fails for another reason says so and saves nothing', async () => {
-  const t = setup();
-  t.discord.getChannel = async () => ({ ok: false, status: 500, error: 'HTTP 500' });
-  const r = await t.run(allow(SETUP));
-  assert.match(r.data.content, /couldn't check/);
-  assert.equal(rows(t.db).length, 0);
-});
-
-test('voice-channel: a backup channel the bot cannot post in is named with the permissions it needs, and nothing is saved', async () => {
-  const t = setup({ script: [{ ok: false, status: 403, error: 'HTTP 403: Missing Permissions (code 50013)' }] });
-  const r = await t.run(allow({ ...SETUP, backup_channel: BAK }));
-  assert.match(r.data.content, /Nothing was saved/);
-  assert.match(r.data.content, new RegExp(`<#${BAK}>: I need View Channel, Send Messages and Attach Files`));
-  assert.match(r.data.content, /Missing Permissions/);
-  assert.deepEqual(t.discord.posts.map((p) => p.channelId), [BAK]);
-  assert.equal(rows(t.db).length, 0);
-});
-
-test('voice-channel: the limit is 25 per server, but changing an existing one is always allowed', async () => {
-  const t = setup();
-  for (let i = 0; i < MAX_SETUPS_PER_GUILD; i++) {
-    t.db.sql(`INSERT INTO recording_setups (voice_channel_id, guild_id, name, created_by, created_at, updated_at) VALUES ('9${String(i).padStart(17, '0')}', '${GUILD}', 'n${i}', 'x', 1, 1)`);
-  }
-  const over = await t.run(allow(SETUP));
-  assert.match(over.data.content, /already allows 25 voice channels/);
-  t.db.sql(`UPDATE recording_setups SET voice_channel_id = '${VC}' WHERE name = 'n0'`);
-  assert.match((await t.run(allow({ ...SETUP, name: 'changed' }))).data.content, /Updated/);
-});
-
-test('voice-channel: with a deferred reply it answers at once and edits the message with the result', async () => {
-  const t = setup({ withDefer: true });
-  const r = await t.run(allow(SETUP));
-  assert.equal(r.type, 5);
-  assert.equal(r.data.flags, 64);
-  await Promise.all(t.deferred);
-  assert.equal(t.discord.edits.length, 1);
-  assert.match(t.discord.edits[0].content, /Allowed recording in/);
-});
-
-test('a voice channel id is never taken over by another server', async () => {
-  const db = createTestDb();
-  assert.deepEqual(await saveRecordingSetup(db, { voiceChannelId: VC, guildId: GUILD, name: 'A', createdBy: ADMIN }, NOW), { ok: true, updated: false });
-  assert.deepEqual(await saveRecordingSetup(db, { voiceChannelId: VC, guildId: OTHER_GUILD, name: 'Hijack', createdBy: MEMBER }, NOW), { ok: false });
-  assert.equal((await getRecordingSetup(db, VC)).name, 'A');
-  assert.equal(await getRecordingSetup(db, VC, OTHER_GUILD), null);
-});
-
-test('saveRecordingSetup no longer writes the old transcript channel column, and leaves an existing value alone', async () => {
-  const db = createTestDb();
-  db.sql(`INSERT INTO recording_setups (voice_channel_id, guild_id, name, transcript_channel_id, created_by, created_at, updated_at) VALUES ('${VC}', '${GUILD}', 'Old', '${TXT}', 'a', 1, 1)`);
-  await saveRecordingSetup(db, { voiceChannelId: VC, guildId: GUILD, name: 'New', createdBy: ADMIN }, NOW);
-  assert.deepEqual([rows(db)[0].name, rows(db)[0].transcript_channel_id], ['New', TXT]);
+  assert.equal(t.db.sql('SELECT COUNT(*) AS n FROM transcript_settings')[0].n, 0, 'nothing saved on a mistake');
+  await t.run(rec('setup', { name: 'Default', glossary: ' Lite\u0000Cut ,\n\t CapCut  ' }));
+  assert.equal((await getTranscriptSettings(t.db, GUILD)).glossary, 'Lite Cut , CapCut');
 });
 
 // ---------- /recording list ----------
 
-test('list: the setups, the whole-server save/post line and the voice channels, in one private reply', async () => {
+test('list: the setups and the whole-server line (post, language, glossary), and how voice channels are chosen', async () => {
   const t = setup();
   const empty = (await t.run(rec('list'))).data.content;
   assert.match(empty, /\*\*Recording setups\*\*/);
-  assert.match(empty, /\*\*Default\*\* \(built in/);
-  assert.match(empty, /\*\*Whole server\*\*.*save \*\*on\*\*, post \*\*on\*\*/);
-  assert.match(empty, /\*\*Voice channels that may be recorded\*\*\nNone yet/);
+  assert.match(empty, /\*\*Default\*\*\n• Nothing is posted in a channel/);
+  assert.match(empty, /\*\*Whole server\*\*.*: post \*\*on\*\*, language \*\*en\*\*, glossary: none\./);
+  assert.doesNotMatch(empty, /save \*\*/, 'saving is always on, so it is not listed');
+  assert.match(empty, /Any voice channel the bot may join can be recorded: choose which ones in Discord \(the bot's \*\*View Channel\*\* and \*\*Connect\*\* permissions\)\./);
+  assert.doesNotMatch(empty, /Voice channels that may be recorded|voice-channel/);
 
-  await t.run(allow({ ...SETUP, backup_channel: BAK, name: 'Design', glossary: 'g'.repeat(200) }));
-  await t.run(allow({ voice_channel: VC2, name: 'Eng' }));
   await saveNamedSetup(t.db, { guildId: GUILD, name: 'Sales', privateChannelId: TXT, createdBy: ADMIN }, NOW);
-  await t.run(rec('setup', { name: 'Default', post: false }));
-  const all = await t.run(rec('list'));
-  assert.ok(isPrivate(all));
-  const text = all.data.content;
+  await t.run(rec('setup', { name: 'Default', post: false, glossary: 'g'.repeat(300), language: 'fr' }));
+  const text = (await t.run(rec('list'))).data.content;
   assert.ok(text.indexOf('**Recording setups**') < text.indexOf('**Sales**'));
   assert.ok(text.indexOf('**Sales**') < text.indexOf('**Whole server**'));
-  assert.ok(text.indexOf('**Whole server**') < text.indexOf('**Voice channels that may be recorded**'));
-  assert.match(text, /save \*\*on\*\*, post \*\*off\*\*/);
-  assert.match(text, /\*\*Design\*\*.*backup/s);
-  assert.match(text, /\*\*Eng\*\*/);
-  assert.ok(text.includes('...'), 'a long glossary is shortened in the list');
-  assert.doesNotMatch(text, /more\./, 'a short list is shown in full');
-  assert.doesNotMatch((await t.run(rec('list', {}, { guild: OTHER_GUILD }))).data.content, /Design|Sales/); // another server sees nothing
+  assert.match(text, /post \*\*off\*\*, language \*\*fr\*\*, glossary: g+\.\.\./, 'a long glossary is shortened');
+  assert.doesNotMatch((await t.run(rec('list', {}, { guild: OTHER_GUILD }))).data.content, /Sales|language \*\*fr/); // another server sees nothing
 });
 
-test('list: the reply always fits Discord\'s 2000-character limit, even with 25 long setups and 25 long voice channels', async () => {
+test('list: the reply always fits Discord\'s 2000-character limit, even with 25 long setups and a 500-character glossary', async () => {
   const t = setup();
-  for (let i = 0; i < MAX_SETUPS_PER_GUILD; i++) {
-    t.db.sql(
-      `INSERT INTO recording_setups (voice_channel_id, guild_id, name, backup_channel_id, glossary, language, created_by, created_at, updated_at)
-       VALUES ('9${String(i).padStart(17, '0')}', '${GUILD}', '${'N'.repeat(50)}', '${BAK}', '${'g'.repeat(500)}', 'en', 'x', 1, 1)`,
-    );
+  for (let i = 0; i < 25; i++) {
     await saveNamedSetup(t.db, { guildId: GUILD, name: `${'S'.repeat(45)} ${String(i).padStart(2, '0')}`, privateChannelId: TXT, summaryChannelId: BAK, linkChannelId: VC2, audio: true, createdBy: ADMIN }, NOW);
   }
+  await t.run(rec('setup', { name: 'Default', glossary: 'g'.repeat(500) }));
   const text = (await t.run(rec('list'))).data.content;
   assert.ok(text.length <= 2000, `reply was ${text.length} characters`);
   assert.match(text, /…and \d+ more\. Use `\/recording setup name:<name>`/);
-  assert.match(text, /…and \d+ more\. Use `\/recording voice-channel voice_channel:<channel>`/);
-  assert.match(text, /\*\*Whole server\*\*/, 'the save/post line is never cut off');
+  assert.match(text, /\*\*Whole server\*\*/, 'the whole-server line is never cut off');
 });
 
 // ---------- /recording delete ----------
 
-test('delete: needs exactly one of name and voice_channel', async () => {
+test('delete: needs a name, and deletes only that recording setup', async () => {
   const t = setup();
-  await t.run(allow(SETUP));
   await saveNamedSetup(t.db, { guildId: GUILD, name: 'Sales', privateChannelId: TXT, createdBy: ADMIN }, NOW);
-  for (const opts of [{}, { name: 'Sales', voice_channel: VC }, { name: '   ' }]) {
-    assert.match((await t.run(rec('delete', opts))).data.content, /Give one of these: `name`.*or `voice_channel`/, JSON.stringify(opts));
-  }
-  assert.equal(rows(t.db).length, 1);
-  assert.equal(t.db.sql('SELECT COUNT(*) AS n FROM named_recording_setups')[0].n, 1, 'nothing was deleted');
+  for (const opts of [{}, { name: '   ' }]) assert.match((await t.run(rec('delete', opts))).data.content, /Give the `name` of the recording setup to delete/, JSON.stringify(opts));
+  assert.equal(named(t.db), 1, 'nothing was deleted');
   assert.match((await t.run(rec('delete', { name: 'Sales' }))).data.content, /Deleted the recording setup \*\*Sales\*\*/);
-  assert.equal(rows(t.db).length, 1, 'deleting a setup leaves the voice channels alone');
+  assert.equal(named(t.db), 0);
 });
 
-test('delete voice_channel: removes it, only in its own server, and then /start-recording refuses that channel', async () => {
-  const t = setup();
-  await t.run(allow(SETUP));
-  assert.match((await t.run(rec('delete', { voice_channel: VC }, { guild: OTHER_GUILD }))).data.content, /not allowed to be recorded, so there is nothing to remove/);
-  assert.equal(rows(t.db).length, 1);
-  assert.match((await t.run(rec('delete', { voice_channel: VC }))).data.content, /can no longer be recorded until it is allowed again/);
-  assert.equal(rows(t.db).length, 0);
-  assert.match((await t.run(rec('delete', { voice_channel: VC }))).data.content, /nothing to remove/);
-  const start = await t.run(slash('start-recording', {}, { user: ADMIN })); // ADMIN is "in" VC
-  assert.match(start.data.content, /not set up for recording/);
-  assert.match(start.data.content, /\/recording voice-channel/);
-  assert.equal(t.db.sql('SELECT COUNT(*) AS n FROM recording_sessions')[0].n, 0);
-});
+// ---------- definitions ----------
 
-test('start-recording: only works for a channel that has been allowed in THIS server', async () => {
-  const t = setup();
-  assert.match((await t.run(slash('start-recording', {}))).data.content, /not set up for recording yet/);
-  await t.run(allow(SETUP));
-  assert.doesNotMatch((await t.run(slash('start-recording', {}))).data.content, /not set up/);
-  // a setup that belongs to another server does not count
-  t.db.sql(`UPDATE recording_setups SET guild_id = '${OTHER_GUILD}'`);
-  t.db.sql('DELETE FROM recording_sessions');
-  assert.match((await t.run(slash('start-recording', {}))).data.content, /not set up for recording yet/);
-});
-
-test('definitions: /recording is the only admin command, limited to Manage Server by default, with the right channel kinds', () => {
+test('definitions: /recording is the only admin command, limited to Manage Server by default', () => {
   const by = (n) => COMMANDS.find((c) => c.name === n);
   assert.equal(by('recording').default_member_permissions, '32');
   assert.deepEqual(by('recording').contexts, [0]);
-  const vc = by('recording').options.find((o) => o.name === 'voice-channel');
-  const opts = Object.fromEntries(vc.options.map((o) => [o.name, o]));
-  assert.deepEqual(Object.keys(opts), ['voice_channel', 'name', 'backup_channel', 'language', 'glossary', 'clear']);
-  assert.deepEqual([opts.voice_channel.required, !!opts.name.required, !!opts.backup_channel.required], [true, false, false]);
-  assert.deepEqual(opts.voice_channel.channel_types, [2]);
-  assert.deepEqual(opts.backup_channel.channel_types, [0, 5]);
-  assert.equal(opts.glossary.max_length, 500);
+  assert.ok(!by('recording').options.some((o) => o.name === 'voice-channel'), 'no voice channel allowlist');
   assert.ok(!COMMANDS.some((c) => c.name !== 'recording' && c.default_member_permissions), 'other commands stay open to everyone');
+  assert.deepEqual(by('start-recording').options.find((o) => o.name === 'channel').channel_types, [2]);
 });
 
 // ---------- the Worker endpoint the recorder calls ----------
@@ -364,54 +220,60 @@ function api(db) {
 const addSession = (db, id, channel = VC, guild = GUILD, status = 'starting') =>
   db.sql(`INSERT INTO recording_sessions (id, voice_channel_id, guild_id, started_by, status, created_at, updated_at, start_channel_id) VALUES ('${id}', '${channel}', '${guild}', 'u', '${status}', ${NOW}, ${NOW}, '${TXT}')`);
 
-test('config endpoint: needs the secret, returns only the session\'s own channel settings, 404 otherwise', async () => {
+test('config endpoint: needs the secret; any session\'s voice channel gets its settings, with the server\'s glossary and language', async () => {
   const t = setup();
-  await t.run(allow({ ...SETUP, backup_channel: BAK, name: 'Design', language: 'fr', glossary: 'Foo' }));
-  await t.run(allow({ voice_channel: VC2, name: 'Eng' }));
+  await t.run(rec('setup', { name: 'Default', glossary: 'Foo', language: 'fr' }));
   addSession(t.db, 'sess1234');
-  addSession(t.db, 'nosetup1', '666666666666666666');
-  addSession(t.db, 'wrongguild', VC, OTHER_GUILD, 'done'); // an ended session, so it does not clash with the live one
+  addSession(t.db, 'never1set', '666666666666666666'); // a voice channel nobody set up: no allowlist, so it is answered all the same
+  addSession(t.db, 'endedone', VC2, GUILD, 'done');
+  addSession(t.db, 'othersrv', VC2, OTHER_GUILD);
   const call = api(t.db);
 
   const ok = await call('GET', '/api/sessions/sess1234/config');
   assert.equal(ok.status, 200);
   assert.equal(ok.headers.get('Cache-Control'), 'no-store');
   assert.deepEqual(await ok.json(), {
-    voice_channel_id: VC, guild_id: GUILD, name: 'Design', transcript_channel_id: TXT, save: true, post: true, dm_user_id: null, backup_channel_id: BAK, glossary: 'Foo', language: 'fr',
+    // no setup name on the session: the Default, which posts nothing in a channel (and 'u' is nobody to message)
+    voice_channel_id: VC, guild_id: GUILD, name: null, transcript_channel_id: null, save: true, post: false, dm_user_id: null, backup_channel_id: null, glossary: 'Foo', language: 'fr', timezone: 'UTC',
     summary_channel_id: null, link_channel_id: null, audio_channel_id: null, setup_name: null,
   });
+  const unset = await (await call('GET', '/api/sessions/never1set/config')).json();
+  assert.equal(unset.voice_channel_id, '666666666666666666');
+  const other = await (await call('GET', '/api/sessions/othersrv/config')).json();
+  assert.deepEqual([other.guild_id, other.glossary, other.language], [OTHER_GUILD, '', 'en'], 'another server has its own (default) settings');
   for (const secret of [null, 'wrong', '']) assert.equal((await call('GET', '/api/sessions/sess1234/config', secret)).status, 401);
   assert.equal((await call('POST', '/api/sessions/sess1234/config')).status, 405);
   assert.equal((await call('GET', '/api/sessions/unknownid/config')).status, 404);
   assert.equal((await call('GET', '/api/sessions/bad%20id/config')).status, 404);
-  assert.equal((await call('GET', '/api/sessions/nosetup1/config')).status, 404); // session for a channel with no setup
-  assert.equal((await call('GET', '/api/sessions/wrongguild/config')).status, 409); // an ended session is refused before anything else
-  t.db.sql("UPDATE recording_sessions SET status = 'running', voice_channel_id = '121212121212121212' WHERE id = 'wrongguild'");
-  t.db.sql("INSERT INTO recording_setups (voice_channel_id, guild_id, name, created_by, created_at, updated_at) VALUES ('121212121212121212', '" + GUILD + "', 'X', 'a', 1, 1)");
-  assert.equal((await call('GET', '/api/sessions/wrongguild/config')).status, 404); // setup belongs to a different server than the session
+  assert.equal((await call('GET', '/api/sessions/endedone/config')).status, 409, 'an ended session is refused');
   const text = await (await call('GET', '/api/sessions/sess1234/config')).text();
-  assert.ok(!text.includes(VC2) && !text.includes('Eng'), 'never another channel\'s settings');
+  assert.ok(!text.includes(VC2), 'never another session\'s channel');
 });
 
 // ---------- the recorder side ----------
 
-const goodTeam = { voiceChannelId: VC, name: 'Design', transcriptChannelId: TXT, save: true, post: true, dmUserId: '', backupChannelId: '', glossary: 'Foo', language: 'en', summaryChannelId: '', linkChannelId: '', audioChannelId: '', setupName: '' };
+const goodTeam = { voiceChannelId: VC, name: 'Design', transcriptChannelId: TXT, save: true, post: true, dmUserId: '', backupChannelId: '', glossary: 'Foo', language: 'en', timezone: '', summaryChannelId: '', linkChannelId: '', audioChannelId: '', setupName: '' };
 const ENV = { DISCORD_TOKEN: 't', CHANNEL_ID: VC };
 
 test('parseSessionConfig: settings from the Worker win; TEAM_CONFIG is only the fallback', () => {
   const fromWorker = parseSessionConfig({ ...ENV, TEAM_CONFIG: 'not even json' }, goodTeam);
-  assert.deepEqual(fromWorker.team, { name: 'Design', transcriptChannelId: TXT, save: true, post: true, dmUserId: '', backupChannelId: '', glossary: 'Foo', language: 'en', summaryChannelId: '', linkChannelId: '', audioChannelId: '', setupName: '' });
+  assert.deepEqual(fromWorker.team, { name: 'Design', nameFromChannel: false, transcriptChannelId: TXT, save: true, post: true, dmUserId: '', backupChannelId: '', glossary: 'Foo', language: 'en', timezone: 'UTC', summaryChannelId: '', linkChannelId: '', audioChannelId: '', setupName: '' });
   const teamConfig = JSON.stringify({ [VC]: { name: 'FromSecret', transcriptChannelId: BAK } });
   assert.equal(parseSessionConfig({ ...ENV, TEAM_CONFIG: teamConfig }, goodTeam).team.name, 'Design');
   assert.equal(parseSessionConfig({ ...ENV, TEAM_CONFIG: teamConfig }, null).team.name, 'FromSecret');
   assert.equal(parseSessionConfig({ ...ENV, TEAM_CONFIG: teamConfig }).team.name, 'FromSecret'); // old call style still works
 });
 
-test('parseSessionConfig: Worker settings are checked too, and the error tells you how to fix a missing setup', () => {
+test('parseSessionConfig: no name from the Worker means the voice channel\'s name will be used (until then "Team")', () => {
+  const cfg = parseSessionConfig(ENV, { ...goodTeam, name: '' });
+  assert.deepEqual([cfg.team.name, cfg.team.nameFromChannel], ['Team', true]);
+});
+
+test('parseSessionConfig: Worker settings are checked too, and the error says how to start a recording properly', () => {
   assert.throws(() => parseSessionConfig(ENV, { ...goodTeam, voiceChannelId: VC2 }), /different voice channel/);
   assert.throws(() => parseSessionConfig(ENV, { ...goodTeam, transcriptChannelId: 'nope' }), /transcriptChannelId/);
   assert.throws(() => parseSessionConfig(ENV, { ...goodTeam, backupChannelId: TXT }), /different channel/);
-  assert.throws(() => parseSessionConfig(ENV, null), /\/recording voice-channel.*TEAM_CONFIG has no entry/);
+  assert.throws(() => parseSessionConfig(ENV, null), /not started by the Worker with \/start-recording or a scheduled meeting, and TEAM_CONFIG has no entry/);
 });
 
 test('fetchRemoteTeam: found, not started by the Worker, 404, bad secret', async () => {
@@ -431,7 +293,7 @@ test('fetchRemoteTeam: found, not started by the Worker, 404, bad secret', async
     assert.equal(r.found, false);
     assert.match(r.reason, /not started by the Worker/);
   }
-  assert.match((await fetchRemoteTeam(env, { fetchImpl: async () => new Response('{}', { status: 404 }) })).reason, /no setup for this voice channel/);
+  assert.match((await fetchRemoteTeam(env, { fetchImpl: async () => new Response('{}', { status: 404 }) })).reason, /does not know this recording session/);
   assert.match((await fetchRemoteTeam(env, { fetchImpl: async () => new Response('{}', { status: 401 }) })).reason, /rejected WORKER_SHARED_SECRET/);
 });
 
@@ -459,18 +321,24 @@ test('fetchRemoteTeam: retries a flaky Worker, gives up politely, never throws, 
   assert.equal(calls, 1);
 });
 
-test('contract: the recorder\'s fetchRemoteTeam and the Worker agree, end to end from /recording voice-channel', async () => {
+test('contract: the recorder\'s fetchRemoteTeam and the Worker agree, end to end from /recording setup and /start-recording', async () => {
   const t = setup();
-  await t.run(allow({ ...SETUP, name: 'Design team', glossary: 'LiteCut' }));
-  addSession(t.db, 'sess1234');
+  await t.run(rec('setup', { name: 'Default', glossary: 'LiteCut', language: 'es' }));
+  await t.run(slash('start-recording', {})); // ADMIN is "in" VC, a channel nobody set up
+  const [s] = t.db.sql('SELECT * FROM recording_sessions');
+  assert.equal(s.voice_channel_id, VC);
   const call = api(t.db);
   const fetchImpl = (url, init) => call('GET', new URL(url).pathname, init.headers.Authorization.replace('Bearer ', ''));
-  const env = { DISCORD_TOKEN: 't', CHANNEL_ID: VC, SESSION_ID: 'sess1234', WORKER_URL: 'https://w.example', WORKER_SHARED_SECRET: SECRET };
+  const env = { DISCORD_TOKEN: 't', CHANNEL_ID: VC, SESSION_ID: s.id, WORKER_URL: 'https://w.example', WORKER_SHARED_SECRET: SECRET };
   const remote = await fetchRemoteTeam(env, { fetchImpl });
   assert.equal(remote.found, true);
   const cfg = parseSessionConfig(env, remote.team); // no TEAM_CONFIG at all
-  assert.deepEqual(cfg.team, { name: 'Design team', transcriptChannelId: TXT, save: true, post: true, dmUserId: '', backupChannelId: '', glossary: 'LiteCut', language: 'en', summaryChannelId: '', linkChannelId: '', audioChannelId: '', setupName: '' });
-  assert.equal(cfg.sessionId, 'sess1234');
+  assert.deepEqual(
+    [cfg.team.name, cfg.team.nameFromChannel, cfg.team.glossary, cfg.team.language, cfg.team.backupChannelId, cfg.team.setupName],
+    ['Team', true, 'LiteCut', 'es', '', 'Default'],
+    'the heading will be the voice channel\'s name; the glossary and language are the server\'s',
+  );
+  assert.equal(cfg.sessionId, s.id);
 });
 
 // ---------- Discord client ----------

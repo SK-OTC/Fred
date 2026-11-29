@@ -7,7 +7,7 @@ import { handleInteraction } from '../src/commands.js';
 import { handleApi } from '../src/api.js';
 import { runDueJobs } from '../src/scheduler.js';
 import { autoRecord } from '../src/auto-record.js';
-import { createSession, resolveRouting, DEFAULT_TRANSCRIPT_SETTINGS } from '../src/recording-store.js';
+import { createSession, resolveRouting, saveTranscriptSettings, DEFAULT_TRANSCRIPT_SETTINGS } from '../src/recording-store.js';
 import { BUILTIN_DEFAULT, resolveNamedSetup, saveNamedSetup, sessionRouting, withDefaults } from '../src/named-setups.js';
 import { recordingStatusLine } from '../src/messages.js';
 import { fetchRemoteTeam } from '../recorder/remote-config.mjs';
@@ -16,8 +16,9 @@ import { createFakeDiscord, createTestDb } from './helpers/d1.js';
 const NOW = Math.floor(Date.UTC(2026, 10, 22, 12, 0, 0) / 1000);
 const GUILD = '222222222222222222';
 const OTHER_GUILD = '888888888888888888';
-const VC = '111111111111111111'; // allowed with /recording voice-channel
-const VC_NO_SETUP = '555555555555555555';
+const VC = '111111111111111111'; // a voice channel the bot can see
+const VC_NO_SETUP = '555555555555555555'; // another visible voice channel, never set up: recorded all the same (no allowlist)
+const HIDDEN_VC = '121212121212121212'; // a channel Discord does not show the bot
 const MEETING_CH = '999999999999999999'; // where the command is typed / reminders go
 const PRIV = '301000000000000001'; // a private text channel (hidden from @everyone)
 const OPEN = '301000000000000002'; // a text channel everyone can see
@@ -48,7 +49,6 @@ function fakeRecorder(result = { ok: true }) {
 
 function setup({ recorder = fakeRecorder(), script = [] } = {}) {
   const db = createTestDb();
-  db.sql(`INSERT INTO recording_setups (voice_channel_id, guild_id, name, created_by, created_at, updated_at) VALUES ('${VC}', '${GUILD}', 'Sales', 'a', ${NOW}, ${NOW})`);
   const discord = createFakeDiscord(script, { channels });
   const deferred = [];
   const run = async (interaction, { defer = false } = {}) =>
@@ -108,25 +108,25 @@ test('/recording setup: only Manage Server; everyone else is refused and nothing
 
 test('/recording setup: checks each new channel and posts in it, private first and the most public last, then saves', async () => {
   const t = setup();
-  const r = await t.run(recording('setup', { name: 'Sales', private_channel: PRIV, summary_channel: SUMMARY, link_channel: LINKS, audio: true }), { defer: true });
+  const r = await t.run(recording('setup', { name: 'Sales', private_channel: PRIV, summary_channel: SUMMARY }), { defer: true });
   const text = await settle(t, r);
   assert.match(text, /Saved the recording setup/);
   assert.match(text, new RegExp(`Transcript file: <#${PRIV}>`));
   assert.match(text, new RegExp(`Summary and its link: <#${SUMMARY}>`));
-  assert.match(text, new RegExp(`Recording-ready link: <#${LINKS}>`));
-  assert.match(text, new RegExp(`Audio: posted in <#${PRIV}>`));
-  assert.deepEqual(t.discord.posts.map((p) => p.channelId), [PRIV, SUMMARY, LINKS]);
-  assert.match(t.discord.posts[0].content, /Transcripts and audio of meetings that use the \*\*Sales\*\* recording setup/);
+  assert.doesNotMatch(text, /Recording-ready link/, 'there is no link channel any more');
+  assert.doesNotMatch(text, /Audio/, 'there is no audio setting any more');
+  assert.deepEqual(t.discord.posts.map((p) => p.channelId), [PRIV, SUMMARY]);
+  assert.match(t.discord.posts[0].content, /^Transcripts of meetings that use the \*\*Sales\*\* recording setup/);
   assert.ok(!/Warning/.test(text), 'a private channel that hides itself from @everyone gets no warning');
   const [row] = namedRows(t.db);
-  assert.deepEqual([row.name, row.private_channel_id, row.summary_channel_id, row.link_channel_id, row.audio], ['Sales', PRIV, SUMMARY, LINKS, 1]);
+  assert.deepEqual([row.name, row.private_channel_id, row.summary_channel_id, row.link_channel_id, row.audio], ['Sales', PRIV, SUMMARY, null, 0]);
 });
 
 test('/recording setup: a channel the bot cannot see, a voice channel, or one in another server saves nothing and posts nothing', async () => {
   for (const [opts, why] of [
     [{ private_channel: '301000000000000099' }, /can't see/],
     [{ summary_channel: VC }, /must be a text channel/],
-    [{ link_channel: ELSEWHERE }, /not in this server/],
+    [{ summary_channel: ELSEWHERE }, /not in this server/],
   ]) {
     const t = setup();
     const text = await settle(t, await t.run(recording('setup', { name: 'Sales', ...opts }), { defer: true }));
@@ -153,21 +153,24 @@ test('/recording setup: a "private" channel visible to everyone is saved with a 
   assert.match(text, new RegExp(`Warning: <#${OPEN}> does not hide itself from @everyone, so it may not be private`));
 });
 
-test('/recording setup: audio needs a private channel (its own or the Default\'s); audio never goes to a fallback channel', async () => {
+test('/recording setup: audio is never posted: an old audio:True is ignored, and a setup saved with audio on routes no audio', async () => {
   const t = setup();
-  const r = await t.run(recording('setup', { name: 'Sales', summary_channel: SUMMARY, audio: true }));
-  assert.match(r.data.content, /`audio:True` needs a private channel/);
-  assert.equal(namedRows(t.db).length, 0);
   await addSetup(t.db, 'Default', { privateId: PRIV });
   const ok = await settle(t, await t.run(recording('setup', { name: 'Sales', summary_channel: SUMMARY, audio: true }), { defer: true }));
-  assert.match(ok, new RegExp(`Audio: posted in <#${PRIV}>`));
+  assert.doesNotMatch(ok, /Audio/);
   assert.match(ok, new RegExp(`Transcript file: <#${PRIV}> \\(from Default\\)`));
+  assert.equal(namedRows(t.db).find((s) => s.name === 'Sales').audio, 0);
+  // a setup written with audio = 1 before the option was removed (migration 0020 turns these off too)
+  await addSetup(t.db, 'Old', { privateId: PRIV, linkId: SUMMARY, audio: true });
+  const old = sessionRouting((await resolveNamedSetup(t.db, GUILD, 'Old')).setup);
+  assert.equal(old.audioChannelId, null, 'no audio');
+  assert.equal(old.linkChannelId, null, 'and no "recording is ready" link, even from a link channel saved earlier');
 });
 
 test('/recording setup: just the name shows it; the Default is built in until saved; clear blanks a channel; unchanged channels are not re-posted', async () => {
   const t = setup();
   const shown = await t.run(recording('setup', { name: 'default' }));
-  assert.match(shown.data.content, /\*\*Default\*\* \(built in: nothing saved yet\)/);
+  assert.match(shown.data.content, /\*\*Default\*\*\n• Nothing is posted in a channel: the transcript file, the summary and its link are sent in a private message/);
   assert.equal(namedRows(t.db).length, 0, 'showing saves nothing');
 
   await settle(t, await t.run(recording('setup', { name: 'Sales', private_channel: PRIV, summary_channel: SUMMARY }), { defer: true }));
@@ -211,14 +214,14 @@ test('/new-meeting with a Discord voice channel location and a named setup: save
   await addSetup(t.db, 'Sales', { privateId: PRIV, summaryId: SUMMARY, linkId: LINKS });
   const r = await t.run(slash('new-meeting', { name: 'Pipeline review', date: TOMORROW, time: '15:00', timezone: 'UTC', location: link(), recording_setup: 'sales' }));
   assert.match(r.data.content, /Meeting scheduled/);
-  assert.match(r.data.content, new RegExp(`Recording: starts automatically in <#${VC}> at the meeting time, with the \\*\\*Sales\\*\\* recording setup \\(transcript → <#${PRIV}>, summary → <#${SUMMARY}>, recording link → <#${LINKS}>\\)`));
+  assert.match(r.data.content, new RegExp(`Recording: starts automatically in <#${VC}> at the meeting time, with the \\*\\*Sales\\*\\* recording setup \\(transcript → <#${PRIV}>, summary → <#${SUMMARY}>\\)`));
   assert.equal(meetings(t.db)[0].recording_setup, 'Sales', 'kept with its real spelling');
 });
 
 test('/new-meeting with a Discord location and no setup: the Default is used (stored as blank) and the reply says so', async () => {
   const t = setup();
   const r = await t.run(slash('new-meeting', { name: 'Standup', date: TOMORROW, time: '15:00', timezone: 'UTC', location: link() }));
-  assert.match(r.data.content, /with the \*\*Default\*\* recording setup \(transcript → <#999999999999999999>, summary with the transcript\)/);
+  assert.match(r.data.content, /with the \*\*Default\*\* recording setup \(nothing is posted in a channel: the transcript, summary and link are sent privately to the meeting's creator\)/);
   assert.equal(meetings(t.db)[0].recording_setup, null);
 });
 
@@ -243,11 +246,11 @@ test('/new-meeting: recording_setup with a Google Meet or any other location is 
   }
 });
 
-test('/new-meeting: a voice channel not allowed with /recording voice-channel, or a link to another server, says it will NOT be recorded', async () => {
+test('/new-meeting: any voice channel in this server will be recorded (no allowlist); a link to another server says it will NOT be recorded', async () => {
   const t = setup();
   const r = await t.run(slash('new-meeting', { name: 'A', date: TOMORROW, time: '15:00', timezone: 'UTC', location: link(VC_NO_SETUP) }));
-  assert.match(r.data.content, new RegExp(`<#${VC_NO_SETUP}> is not set up for recording, so this meeting will \\*\\*not\\*\\* be recorded`));
-  assert.match(r.data.content, /A server admin can allow it with `\/recording voice-channel`/);
+  assert.match(r.data.content, new RegExp(`Recording: starts automatically in <#${VC_NO_SETUP}> at the meeting time`));
+  assert.doesNotMatch(r.data.content, /not set up for recording|voice-channel/);
   const other = await t.run(slash('new-meeting', { name: 'B', date: TOMORROW, time: '15:00', timezone: 'UTC', location: link('666666666666666666', OTHER_GUILD) }));
   assert.match(other.data.content, /another server, so this meeting will not be recorded/);
 });
@@ -346,7 +349,7 @@ test('at the start: a Discord voice channel meeting records, with the setup\'s c
   const [s] = sessions(t.db);
   assert.deepEqual(
     [s.setup_name, s.private_channel_id, s.summary_channel_id, s.link_channel_id, s.audio_channel_id, s.meeting_fire_at],
-    ['Sales', PRIV, SUMMARY, LINKS, PRIV, START],
+    ['Sales', PRIV, SUMMARY, null, null, START],
   );
   const [msg] = startPosts(t);
   assert.match(msg.content, new RegExp(`🔴 Recording: the bot is joining <#${VC}> to record and transcribe this meeting \\(recording setup: \\*\\*Sales\\*\\*\\)`));
@@ -377,9 +380,10 @@ test('at the start: non-Discord locations never record and add no line; a Discor
     assert.ok(!/Recording|recorded/.test(msg.content), location);
   }
   const t = setup();
-  await scheduled(t, { location: link(VC_NO_SETUP) });
+  await scheduled(t, { location: link(HIDDEN_VC) });
   await t.tick(START);
-  assert.match(startPosts(t)[0].content, new RegExp(`⚠️ Not recorded: <#${VC_NO_SETUP}> is not set up for recording`));
+  assert.match(startPosts(t)[0].content, new RegExp(`⚠️ Not recorded: I can't see <#${HIDDEN_VC}>\\. Give the bot View Channel and Connect there\\.`));
+  assert.equal(t.recorder.calls.length, 0);
 });
 
 test('at the start: GitHub refusing is shown as "not recorded" without its error text', async () => {
@@ -421,15 +425,14 @@ test('the database itself refuses a second session for the same meeting occurren
 
 // ---------- routing and the recorder API ----------
 
-test('resolveRouting: named channels win; blanks fall back as before; a link channel equal to the private one is dropped; posting off wins', () => {
+test('resolveRouting: named channels win; blanks fall back to the meeting channel; a link channel equal to the private one is dropped; posting off wins', () => {
   const settings = DEFAULT_TRANSCRIPT_SETTINGS;
-  const vcSetup = { backup_channel_id: '400000000000000001' };
-  const base = resolveRouting({ settings, setup: vcSetup, session: { start_channel_id: MEETING_CH } });
-  assert.deepEqual([base.privateChannelId, base.summaryChannelId, base.linkChannelId, base.audioChannelId], [MEETING_CH, MEETING_CH, null, '400000000000000001']);
-  const named = resolveRouting({ settings, setup: vcSetup, session: { start_channel_id: MEETING_CH, private_channel_id: PRIV, summary_channel_id: SUMMARY, link_channel_id: LINKS, audio_channel_id: PRIV } });
+  const base = resolveRouting({ settings, session: { setup_name: 'Sales', start_channel_id: MEETING_CH } });
+  assert.deepEqual([base.privateChannelId, base.summaryChannelId, base.linkChannelId, base.audioChannelId, base.backupChannelId], [MEETING_CH, MEETING_CH, null, null, null], 'no audio without a setup that keeps it, and no backup channel');
+  const named = resolveRouting({ settings, session: { setup_name: 'Sales', start_channel_id: MEETING_CH, private_channel_id: PRIV, summary_channel_id: SUMMARY, link_channel_id: LINKS, audio_channel_id: PRIV } });
   assert.deepEqual([named.privateChannelId, named.summaryChannelId, named.linkChannelId, named.audioChannelId], [PRIV, SUMMARY, LINKS, PRIV]);
-  assert.equal(resolveRouting({ settings, setup: vcSetup, session: { private_channel_id: PRIV, link_channel_id: PRIV } }).linkChannelId, null);
-  const off = resolveRouting({ settings: { save: true, post: false }, setup: vcSetup, session: { private_channel_id: PRIV, summary_channel_id: SUMMARY, link_channel_id: LINKS } });
+  assert.equal(resolveRouting({ settings, session: { setup_name: 'Sales', private_channel_id: PRIV, link_channel_id: PRIV } }).linkChannelId, null);
+  const off = resolveRouting({ settings: { save: true, post: false }, session: { setup_name: 'Sales', private_channel_id: PRIV, summary_channel_id: SUMMARY, link_channel_id: LINKS } });
   assert.deepEqual([off.privateChannelId, off.summaryChannelId, off.linkChannelId], [null, null, null]);
 });
 
@@ -441,10 +444,10 @@ test('resolveNamedSetup / withDefaults / sessionRouting: Default, named with inh
   await saveNamedSetup(db, { guildId: GUILD, name: 'Sales', summaryChannelId: SUMMARY, audio: true, createdBy: ADMIN }, NOW);
   const sales = await resolveNamedSetup(db, GUILD, 'SALES');
   assert.deepEqual([sales.setup.name, sales.setup.private_channel_id, sales.setup.summary_channel_id, sales.fallback], ['Sales', PRIV, SUMMARY, null]);
-  assert.deepEqual(sessionRouting(sales.setup), { setupName: 'Sales', privateChannelId: PRIV, summaryChannelId: SUMMARY, linkChannelId: null, audioChannelId: PRIV });
+  assert.deepEqual(sessionRouting(sales.setup), { setupName: 'Sales', privateChannelId: PRIV, summaryChannelId: SUMMARY, linkChannelId: null, audioChannelId: null });
   const gone = await resolveNamedSetup(db, GUILD, 'Marketing');
   assert.deepEqual([gone.setup.name, gone.fallback], ['Default', { requested: 'Marketing' }]);
-  assert.equal(sessionRouting({ ...BUILTIN_DEFAULT, audio: 1 }).audioChannelId, null, 'audio without a named private channel is not kept');
+  assert.equal(sessionRouting({ ...BUILTIN_DEFAULT, audio: 1, private_channel_id: PRIV }).audioChannelId, null, 'audio is never routed');
   assert.equal(withDefaults({ name_key: 'default', private_channel_id: null }, { private_channel_id: PRIV }).private_channel_id, null, 'the Default does not inherit from itself');
 });
 
@@ -458,7 +461,7 @@ test('config endpoint: gives the recorder the session\'s fixed routing; an ended
   const cfg = await (await call(s.id)).json();
   assert.deepEqual(
     [cfg.transcript_channel_id, cfg.summary_channel_id, cfg.link_channel_id, cfg.audio_channel_id, cfg.setup_name, cfg.dm_user_id],
-    [PRIV, SUMMARY, LINKS, PRIV, 'Sales', null],
+    [PRIV, SUMMARY, null, null, 'Sales', ADMIN], // the meeting's creator gets the file privately if the private channel refuses it
   );
   // editing the setup mid-meeting does not move this recording's results
   await addSetup(t.db, 'Sales', { privateId: OPEN });
@@ -473,14 +476,26 @@ test('config endpoint: gives the recorder the session\'s fixed routing; an ended
   assert.deepEqual([ended.found, ended.ended], [false, true]);
 });
 
-test('/start-recording (by hand) uses the Default setup and names its channels', async () => {
+test('/start-recording (by hand) uses the Default setup, which sends the results privately even with channels saved on it before', async () => {
   const t = setup();
   await addSetup(t.db, 'Default', { privateId: PRIV, summaryId: SUMMARY });
   const i = slash('start-recording', { channel: VC });
   const r = await t.run(i);
-  assert.match(r.data.content, new RegExp(`The transcript goes to <#${PRIV}> and the summary to <#${SUMMARY}>`));
+  assert.match(r.data.content, /Nothing is posted in a channel: the transcript file, the summary and its link are sent to you in a private message/);
+  assert.doesNotMatch(r.data.content, new RegExp(`<#${PRIV}>|<#${SUMMARY}>`));
   const [s] = sessions(t.db);
-  assert.deepEqual([s.setup_name, s.private_channel_id, s.summary_channel_id], ['Default', PRIV, SUMMARY]);
+  assert.equal(s.setup_name, 'Default');
+});
+
+test('a scheduled meeting with the Default setup: nothing goes to a channel; the meeting\'s creator is messaged', async () => {
+  const t = setup();
+  await addSetup(t.db, 'Default', { privateId: PRIV });
+  await scheduled(t, {});
+  await t.tick(START);
+  const [s] = sessions(t.db);
+  const res = await handleApi(new Request(`https://w.example/api/sessions/${s.id}/config`, { headers: { Authorization: `Bearer ${SECRET}` } }), { DB: t.db, WORKER_SHARED_SECRET: SECRET }, new URL(`https://w.example/api/sessions/${s.id}/config`), START);
+  const cfg = await res.json();
+  assert.deepEqual([cfg.setup_name, cfg.post, cfg.transcript_channel_id, cfg.summary_channel_id, cfg.dm_user_id], ['Default', false, null, null, ADMIN]);
 });
 
 test('recordingStatusLine: nothing for a non-Discord location or a bot without recording; setup names cannot break the formatting', () => {
@@ -490,17 +505,19 @@ test('recordingStatusLine: nothing for a non-Discord location or a bot without r
   assert.match(recordingStatusLine({ applies: true, code: 'busy_server', channelId: VC }), /one call at a time/);
 });
 
-test('a named private channel that is also the voice channel\'s backup channel: the recorder still accepts the settings, and the audio still goes there', async () => {
+test('the recorder gets the server\'s glossary and language, no backup channel, and no name (it uses the voice channel\'s name)', async () => {
   const { parseSessionConfig } = await import('../recorder/config.mjs');
   const t = setup();
-  t.db.sql(`UPDATE recording_setups SET backup_channel_id = '${PRIV}' WHERE voice_channel_id = '${VC}'`);
-  await addSetup(t.db, 'Sales', { privateId: PRIV });
+  await saveTranscriptSettings(t.db, GUILD, { save: true, post: true, glossary: 'LiteCut, CapCut=Cap Cut', language: 'es' }, ADMIN, NOW);
+  await addSetup(t.db, 'Sales', { privateId: PRIV, audio: true });
   await scheduled(t, { recording_setup: 'Sales' });
   await t.tick(START);
   const [s] = sessions(t.db);
   const env = { DISCORD_TOKEN: 't', CHANNEL_ID: VC, SESSION_ID: s.id, WORKER_URL: 'https://w.example', WORKER_SHARED_SECRET: SECRET };
   const remote = await fetchRemoteTeam(env, { fetchImpl: async (url, init) => handleApi(new Request(url, init), { DB: t.db, WORKER_SHARED_SECRET: SECRET }, new URL(url), START) });
   assert.equal(remote.found, true);
-  const cfg = parseSessionConfig(env, remote.team); // used to throw: "backupChannelId must be a different channel from transcriptChannelId"
-  assert.deepEqual([cfg.team.transcriptChannelId, cfg.team.backupChannelId, cfg.team.audioChannelId, cfg.team.setupName], [PRIV, '', PRIV, 'Sales']);
+  const cfg = parseSessionConfig(env, remote.team);
+  assert.deepEqual([cfg.team.transcriptChannelId, cfg.team.backupChannelId, cfg.team.audioChannelId, cfg.team.setupName], [PRIV, '', '', 'Sales'], 'no audio and no backup channel');
+  assert.deepEqual([cfg.team.glossary, cfg.team.language], ['LiteCut, CapCut=Cap Cut', 'es'], 'the whole server\'s glossary and language');
+  assert.equal(cfg.team.nameFromChannel, true, 'no name from the Worker: the recorder uses the voice channel\'s name');
 });

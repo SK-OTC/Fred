@@ -165,6 +165,39 @@ export function discordTimestamp(sec, style = 'F') {
   return `<t:${sec}:${style}>`;
 }
 
+/** `tz` when the runtime knows it (an IANA name, "UTC" or a fixed offset such as "+05:00"), else "UTC". */
+export function safeTimeZone(tz) {
+  if (typeof tz !== 'string' || !tz.trim() || tz.length > 64) return 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return tz;
+  } catch {
+    return 'UTC';
+  }
+}
+
+/**
+ * A zone in words for a recording's date line, at instant `ms`: "UTC", "UTC+05:30" (a fixed offset), or the IANA name with its
+ * offset then, e.g. "Asia/Karachi, UTC+5" or "America/New_York, UTC-5" (summer time shows its own offset).
+ */
+export function zoneLabel(ms, tz) {
+  const zone = safeTimeZone(tz);
+  if (zone === 'UTC' || zone === 'Etc/UTC') return 'UTC';
+  if (/^[+-]\d\d:\d\d$/.test(zone)) return `UTC${zone}`;
+  const off = Math.round(offsetMs(zone, ms) / 60_000);
+  const sign = off < 0 ? '-' : '+';
+  const h = Math.floor(Math.abs(off) / 60);
+  const mi = Math.abs(off) % 60;
+  return `${zone}, UTC${off === 0 ? '' : `${sign}${h}${mi ? `:${String(mi).padStart(2, '0')}` : ''}`}`;
+}
+
+/** "2026-11-26 14:00": the wall-clock date and time of instant `ms` in the zone. */
+export function localStamp(ms, tz) {
+  const p = localParts(ms, safeTimeZone(tz));
+  const two = (n) => String(n).padStart(2, '0');
+  return `${p.y}-${two(p.m)}-${two(p.d)} ${two(p.h)}:${two(p.mi)}`;
+}
+
 /** Human-readable wall-clock label, e.g. "Fri, Nov 20, 2026, 3:00 PM". */
 export function formatLocal(ms, tz) {
   return new Intl.DateTimeFormat('en-US', {

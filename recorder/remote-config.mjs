@@ -23,7 +23,7 @@ export async function fetchRemoteTeam(env, { fetchImpl = fetch, sleep = sleepFor
         headers: { Authorization: `Bearer ${secret}` },
         signal: AbortSignal.timeout(8000),
       });
-      if (res.status === 404) return { found: false, reason: 'the Worker has no setup for this voice channel' };
+      if (res.status === 404) return { found: false, reason: 'the Worker does not know this recording session' };
       // The session already ended (this job was re-run, or is a second copy): the caller must stop, not fall back to TEAM_CONFIG,
       // or the meeting would be recorded and posted twice.
       if (res.status === 409) return { found: false, ended: true, reason: 'this recording session has already ended' };
@@ -42,6 +42,8 @@ export async function fetchRemoteTeam(env, { fetchImpl = fetch, sleep = sleepFor
             backupChannelId: c.backup_channel_id ? String(c.backup_channel_id) : '',
             glossary: String(c.glossary ?? ''),
             language: String(c.language ?? ''),
+            // The meeting's time zone (or the /set-timezone of whoever started the recording), for every date and time shown.
+            timezone: String(c.timezone ?? ''),
             // From the named recording setup (/recording setup); '' = not used.
             summaryChannelId: c.summary_channel_id ? String(c.summary_channel_id) : '',
             linkChannelId: c.link_channel_id ? String(c.link_channel_id) : '',

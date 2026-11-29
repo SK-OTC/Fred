@@ -30,6 +30,9 @@ const MEETING_COLUMNS = new Set([
   'gcal_meet',
   'gcal_provider',
   'recording_setup',
+  'regular_start_at',
+  'gcal_instance_move',
+  'gcal_skip_start_at',
 ]);
 
 // ---------- users ----------

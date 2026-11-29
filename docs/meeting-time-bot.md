@@ -6,9 +6,9 @@ Discord slash commands that post meeting times (as Discord timestamps, so everyo
 /set-timezone  timezone:America/Chicago          (once per person)
 
 /new-meeting  name:Team Sync  date:2026-11-20  time:3pm
-                      [channel] [location] [reminder:2h] [timezone] [repeat:weekly] [ping:@role ping_2 ... ping_5]
-/update-meeting  name:Team Sync  [new_name] [date] [time] [channel] [location] [reminder] [timezone] [repeat] [ping]
-/cancel-meeting  name:Team Sync
+                      [channel] [location] [reminder:2h] [timezone] [repeat:daily|weekdays|weekly] [ping:@role ping_2 ... ping_5]
+/update-meeting  name:Team Sync  [new_name] [date] [time] [apply_to:all|next] [channel] [location] [reminder] [timezone] [repeat] [ping]
+/cancel-meeting  name:Team Sync  [apply_to:all|next]
 /upcoming-meetings
 
 /add-update-preset  name:Team Sync  [time:3pm] [channel] [location] [reminder] [timezone] [repeat] [ping]
@@ -30,8 +30,41 @@ Behaviour worth knowing:
 
 - **Timezones.** Discord never tells a bot a user's timezone, so each person runs `/set-timezone` once, or passes `timezone` on a command. Daylight-saving edge cases are handled: a time that does not exist (spring forward) is rejected, and one that happens twice (fall back) uses the first occurrence and says so.
 - **Date input.** `YYYY-MM-DD`, `today`, or `tomorrow`. Time: `15:00` or `3pm`.
-- **Update.** Only the options you pass change. `time` alone keeps the date, `date` alone keeps the time. `location: none` clears the location. Reminders already sent are never re-sent after an edit. A `timezone`-only update keeps the same instant and changes how weekly repeats are anchored.
-- **Weekly repeat** keeps the same local wall-clock time across daylight-saving changes.
+- **Update.** Only the options you pass change. `time` alone keeps the date, `date` alone keeps the time. `location: none` clears the location. Reminders already sent are never re-sent after an edit. A `timezone`-only update keeps the same instant and changes how repeats are anchored.
+- **Moving one meeting of a series: `apply_to`** (on `/update-meeting`, with a new `date` or `time`; since 2026-11-29,
+  migration 0023).
+  - `apply_to:all` (**This and all later meetings**, the default, as before): the series moves. `time` alone keeps the series'
+    date. If the next meeting had been moved on its own, that move is replaced.
+  - `apply_to:next` (**Only the next meeting**): only the upcoming meeting moves; every later one keeps its usual time, and once
+    the moved meeting has happened the series goes on as usual. Rules: only `date`/`time` may change with it (other options are
+    refused; change them separately, for every meeting); the moved meeting must stay before the one after it; moving it earlier is
+    fine; a weekdays series may have its one moved meeting on a weekend; moving it back to its usual time undoes the move. Only the
+    NEXT meeting can be moved on its own, not a later one. A one-off meeting ignores `apply_to`.
+  - **Google Calendar:** `apply_to:next` moves just that occurrence of the Google event (Google's `events.instances` with
+    `originalStart`, then a patch of that occurrence; guests get Google's update email for it). It is refused while another change
+    is still on its way to Google, and for an event Google has not created yet. The Apps Script route needs the current Code.gs
+    (an older copy answers "unknown action": the meeting then shows a calendar error saying to redeploy, and Discord keeps the move).
+    Not known (Google does not document it): what Google does with that moved occurrence when the whole series is changed later.
+- **Cancelling one meeting of a series: `apply_to`** (on `/cancel-meeting`; since 2026-11-29, migration 0024).
+  - `apply_to:all` (**The whole series**, the default, as before): the meeting and all its reminders are cancelled.
+  - `apply_to:next` (**Only the next meeting**): the next meeting does not happen (no reminder, start message or recording); the
+    series goes on from the one after it at its usual time. A next meeting that had been moved on its own is the one skipped, and
+    the series goes back to its usual time. Skipping again skips the one after. A one-off meeting ignores `apply_to` (it is cancelled).
+    Same permission as cancelling: the creator or someone with Manage Server.
+  - **Google Calendar:** only that occurrence is cancelled (found with `events.instances` by its original start, then its `status`
+    is set to `cancelled`, Google's documented way; guests get Google's cancellation email for it). Refused while another change is
+    still on its way to Google. An event Google has not created yet is simply created from the meeting after the skipped one. With
+    an older Code.gs ("unknown action") the organiser is told to delete that occurrence in Google Calendar themselves.
+- **Repeat:** `daily` (every day), `weekdays` (Monday to Friday) or `weekly` (same day each week), always at the same local
+  wall-clock time in the meeting's time zone, across daylight-saving changes (`src/repeat.js`; daily and weekdays since
+  2026-11-29, migration 0022). Weekdays are judged on the meeting zone's calendar, not UTC. A weekdays meeting must start (and
+  stay, when moved) on a weekday; a weekend date is refused with a clear message. After each occurrence the meeting moves to its
+  next one; a series that fell behind (the bot was down) resumes at the next future occurrence, never in the past.
+- **Google Calendar:** the event gets the matching rule: `FREQ=DAILY`, `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR` or `FREQ=WEEKLY`. For a
+  fixed-offset zone such as `-05:00` (sent to Google as UTC) the weekdays are moved to the UTC days they fall on. The Apps Script
+  route needs the **current Code.gs** for daily and weekdays: an older deployed copy saves them as a single event, which the bot
+  detects and shows as a calendar error in `/upcoming-meetings` (paste the new Code.gs, deploy a new version, then change the
+  meeting again). The Google sign-in route needs nothing.
 - **Permissions.** Anyone can create. Only the creator, or someone with Manage Server or Administrator, can update or cancel.
 - **Accuracy.** Cloudflare cron runs once a minute, so messages go out within about a minute of their time.
 - **Outages.** A message that is more than 10 minutes late is **skipped**, not sent, so nobody gets a misleading "starts in 5 minutes" an hour after the fact. Failed sends retry with backoff (about 1, 2 and 4 minutes); permanent errors such as missing channel permissions show up as a ⚠️ line in `/upcoming-meetings`. A worker that crashes mid-send is retried after 2 minutes, so the worst case is a duplicate message, never a silent miss.
@@ -111,7 +144,7 @@ npm run dev       # local worker (copy .dev.vars.example to .dev.vars first)
 ```
 src/index.js       Worker entry: interactions endpoint + cron trigger
 src/commands.js    slash command handlers (create/update/cancel/list/set-timezone, autocomplete)
-src/scheduler.js   reminder delivery: claim, send, retry, skip stale, roll weekly meetings forward
+src/scheduler.js   reminder delivery: claim, send, retry, skip stale, roll repeating meetings forward
 src/store.js       all SQL (D1)
 src/time.js        timezone/DST-safe parsing and conversion
 src/discord.js     signature verification + REST client

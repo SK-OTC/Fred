@@ -9,6 +9,7 @@ import { runSummaryChain, splitMessage } from '../pipeline/summary.mjs';
 import { composeSummaryMessage } from '../pipeline/summary-message.mjs';
 import { uploadTranscript, shortId } from '../pipeline/upload.mjs';
 import { batchAttachments } from './stop.mjs';
+import { localStamp, zoneLabel } from '../src/time.js';
 
 /**
  * speakers: [{ label, name, files }]     (name may be null)
@@ -40,7 +41,7 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
       log,
     });
     const lengthSec = Math.max(0, stats.lengthSec - offsetSec);
-    const header = buildHeader({ startedAt, lengthSec, speakers: stats.speakers, names, engines: stats.engines, labels: stats.labels, primaryName: stats.primaryName, fallbackName: stats.fallbackName, fallbackBatches: stats.fallbackBatches, failedBatches: stats.failedBatches });
+    const header = buildHeader({ startedAt, timezone: cfg.team.timezone, lengthSec, speakers: stats.speakers, names, engines: stats.engines, labels: stats.labels, primaryName: stats.primaryName, fallbackName: stats.fallbackName, fallbackBatches: stats.fallbackBatches, failedBatches: stats.failedBatches });
     const text = formatTranscript({ lines, failures, names, offsetSec, header });
     const body = text.slice(header.length);
     const id = shortId();
@@ -54,13 +55,14 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
     const dmUserId = cfg.team.dmUserId || '';
 
     // 1. The transcript file, with a short heading (only when posting is on).
-    const when = new Date(startedAt).toISOString().slice(0, 16).replace('T', ' ');
-    const heading = `**${cfg.team.name} meeting transcript** · ${when} UTC · ${hhmmss(lengthSec)} · ID \`${id}\``;
+    const at = new Date(startedAt).getTime();
+    const heading = `**${cfg.team.name} meeting transcript** · ${localStamp(at, cfg.team.timezone)} (${zoneLabel(at, cfg.team.timezone)}) ·${hhmmss(lengthSec)} · ID \`${id}\``;
     const transcriptFile = { name: `transcript-${id}.txt`, data: Buffer.from(text, 'utf8') };
     // A failed post (for example the bot may not Attach Files there, or Discord is down) must not lose the transcript: it is
     // still saved below and the file is sent another way (step 3b). Only Discord's short error text is kept, never content.
     let posted = { messageId: null };
     let postError = null;
+    let fileDmed = false; // the transcript file went to the private message (posting off: the Default setup, or post:False)
     if (post) {
       try {
         posted = await io.postTranscript({ content: heading, file: transcriptFile });
@@ -68,6 +70,17 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
         postError = String(e?.message ?? e).slice(0, 100);
         notes.push(`could not post the transcript file: ${postError}`);
         log(`could not post the transcript file: ${postError}`);
+      }
+    } else if (dmUserId) {
+      // Nothing is posted in a channel, so the file goes privately first; the summary and its link follow in step 4. A user who
+      // does not accept private messages from server members makes this fail: the transcript is still saved (step 3).
+      try {
+        await io.dm(heading, { file: transcriptFile });
+        fileDmed = true;
+      } catch (e) {
+        const why = String(e?.message ?? e).slice(0, 100);
+        notes.push(`could not send the transcript file privately: ${why}`);
+        log(`could not send the transcript file privately: ${why}`);
       }
     }
 
@@ -90,13 +103,14 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
     }
 
     // 2. Summary and next steps. Models are tried in order (Gemma 4, then gpt-oss on Cloudflare, then Groq; providers.mjs).
-    // The model is told the meeting's date (UTC), length, speakers and name, so it can turn "Friday" into a date and tell the
+    // The model is told the meeting's date (in the meeting's time zone), length, speakers and name, so it can turn "Friday" into a date and tell the
     // meeting's purpose from side chat. The default team name "Team" says nothing, so it is left out.
     const chain = providers ?? (chat ? [{ name: chat.name ?? 'groq-gpt-oss', label: chat.label ?? 'the language model', chat }] : []);
     let summary = { ok: false, reason: 'no language model is configured', usage: { neurons: 0, promptTokens: 0, completionTokens: 0, requests: 0 } };
     const meeting = {
       name: cfg.team.name && cfg.team.name !== 'Team' ? cfg.team.name : '',
       startedAt,
+      timezone: cfg.team.timezone,
       lengthSec,
       speakers: [...new Set(lines.map((l) => names[l.speaker] ?? l.speaker).filter(Boolean))],
     };
@@ -151,7 +165,7 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
     }
 
     // 3b. The file could not be posted: send it privately to whoever started the recording, or else to the backup channel.
-    let fileSentTo = null; // 'dm' | 'backup' | null
+    let fileSentTo = fileDmed ? 'dm' : null; // 'dm' | 'backup' | null
     if (postError) {
       if (dmUserId) {
         try {
@@ -171,7 +185,7 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
       }
     }
     // Nothing kept anywhere: not posted, not saved, not sent. The caller reports this run as failed.
-    const lost = Boolean(postError) && !stored.ok && !fileSentTo;
+    const lost = (Boolean(postError) || !post) && !stored.ok && !fileSentTo;
     if (lost) notes.push('the transcript could not be posted, saved or sent anywhere');
 
     // 4. Deliver the summary: in the channel (post on) or in a private message to whoever started the recording (post off).
@@ -218,7 +232,7 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
           return r;
         }
       : null;
-    if (!send) notes.push('nothing was delivered: posting is off and nobody started this recording (a scheduled one), so there is nobody to send the link to');
+    if (!send) notes.push('nothing was delivered: posting is off and there is nobody to send the results to privately');
     else {
       try {
         if (postError) {
@@ -241,7 +255,9 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
           else if (body.trim()) await sendSummary(`Summary unavailable (${summary.reason}). The transcript is complete.`);
           if (wantSave && !stored.ok) {
             const onlyCopy = !post
-              ? 'The file attached to the next message is the only copy.'
+              ? fileDmed
+                ? 'The transcript file sent to you above is the only copy.'
+                : 'The file attached to the next message is the only copy.'
               : !postError
                 ? 'The file above is the only copy.'
                 : fileSentTo === 'dm'
@@ -250,7 +266,7 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
                     ? 'The file in the audio backup channel is the only copy.'
                     : 'No copy of it could be kept.';
             await send(`This transcript could not be saved for the web page and questions (${stored.reason}). ${onlyCopy}`);
-            if (!post) await io.dm('Transcript file', { file: transcriptFile }); // posting is off, so the file has not been sent anywhere yet
+            if (!post && !fileDmed) await io.dm('Transcript file', { file: transcriptFile }); // posting is off and the file was not sent yet
           }
         }
       } catch {
@@ -258,22 +274,23 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
       }
     }
 
-    // 5. Audio backup (pilot). Only to the named setup's private channel (when its audio is on) or the voice channel's backup channel;
-    // with neither, audio is simply deleted with the work folder.
-    const postAudio = cfg.team.audioChannelId && io.postAudio ? io.postAudio : cfg.team.backupChannelId ? io.postBackup : null;
-    if (postAudio) {
-      try {
-        const files = speakers.flatMap((s) => s.files).map((f) => ({ path: f, name: path.basename(f), size: statSync(f).size }));
-        const { batches, tooBig } = batchAttachments(files);
-        for (let i = 0; i < batches.length; i++) {
-          await postAudio(i === 0 ? `Audio backup for transcript \`${id}\` (${cfg.team.name}). Speaker numbers match the transcript order.` : `(more audio, part ${i + 1} of ${batches.length})`, batches[i]);
-        }
-        if (tooBig.length) await postAudio(`Not attached (over the upload limit): ${tooBig.map((f) => f.name).join(', ')}.`, []);
-      } catch (e) {
-        notes.push(`audio backup failed: ${String(e.message).slice(0, 100)}`);
-        log(`audio backup failed: ${e.message}`);
-      }
-    }
+    // 5. Audio: NOT sent anywhere (the owner, 2026-11-29: the meeting audio is not needed). The audio is deleted with the work
+    // folder below. The old sending code is kept, commented out, in case it is wanted again:
+    //
+    // const postAudio = cfg.team.audioChannelId && io.postAudio ? io.postAudio : cfg.team.backupChannelId ? io.postBackup : null;
+    // if (postAudio) {
+    //   try {
+    //     const files = speakers.flatMap((s) => s.files).map((f) => ({ path: f, name: path.basename(f), size: statSync(f).size }));
+    //     const { batches, tooBig } = batchAttachments(files);
+    //     for (let i = 0; i < batches.length; i++) {
+    //       await postAudio(i === 0 ? `Audio backup for transcript \`${id}\` (${cfg.team.name}). Speaker numbers match the transcript order.` : `(more audio, part ${i + 1} of ${batches.length})`, batches[i]);
+    //     }
+    //     if (tooBig.length) await postAudio(`Not attached (over the upload limit): ${tooBig.map((f) => f.name).join(', ')}.`, []);
+    //   } catch (e) {
+    //     notes.push(`audio backup failed: ${String(e.message).slice(0, 100)}`);
+    //     log(`audio backup failed: ${e.message}`);
+    //   }
+    // }
 
     return { ok: true, id, notes, stats: { speakers: stats.speakers.length, batches: stats.batches, failed: stats.failedBatches, fallback: stats.fallbackBatches, dropped: stats.droppedSegments }, stored: stored.ok, summarised: summary.ok, posted: post && !postError, fileSentTo, lost, summaryIn, linkPosted };
   } finally {

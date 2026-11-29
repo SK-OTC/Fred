@@ -1,6 +1,7 @@
-// Settings for one recording session. Everything team-specific comes from /recording voice-channel (fetched from the Worker) or,
+// Settings for one recording session. Everything team-specific comes from the Worker (/recording setup) or,
 // as a fallback, the TEAM_CONFIG secret, so the public workflow only ever sees a channel ID and a session ID.
 // Nothing here talks to Discord.
+import { safeTimeZone } from '../src/time.js';
 
 const ID_RE = /^\d{17,20}$/;
 
@@ -17,7 +18,8 @@ function intIn(value, fallback, min, max, name, problems) {
 
 /**
  * TEAM_CONFIG is JSON: { "<voice channel id>": { "name": "Team A", "transcriptChannelId": "...",
- *   "backupChannelId": "..." (optional), "glossary": "LiteCut, CapCut" (optional), "language": "en" (optional) } }
+ *   "backupChannelId": "..." (optional), "glossary": "LiteCut, CapCut" (optional), "language": "en" (optional),
+ *   "timezone": "Asia/Karachi" (optional, default UTC) } }
  * Only the entry for the channel being recorded is used, so teams are never mixed.
  */
 export function parseSessionConfig(env, remote = null) {
@@ -28,8 +30,8 @@ export function parseSessionConfig(env, remote = null) {
   const channelId = String(env.CHANNEL_ID ?? '').trim();
   if (!ID_RE.test(channelId)) problems.push('CHANNEL_ID must be a voice channel ID (17-20 digits)');
 
-  // Settings made with /recording voice-channel come from the Worker (`remote`) and win. TEAM_CONFIG is the fallback for
-  // runs started by hand or from before /recording voice-channel existed.
+  // Settings from the Worker (`remote`: the session's recording setup and the server's settings) win. TEAM_CONFIG is the
+  // fallback for runs started by hand, without a Worker session.
   let team = null;
   if (remote) {
     if (ID_RE.test(channelId) && remote.voiceChannelId !== channelId) problems.push('the settings from the Worker are for a different voice channel');
@@ -43,7 +45,7 @@ export function parseSessionConfig(env, remote = null) {
     }
   }
   if (!team && ID_RE.test(channelId)) {
-    problems.push('There are no recording settings for this voice channel (no /recording voice-channel from the Worker, and TEAM_CONFIG has no entry for it), so the bot does not know where to post');
+    problems.push('There are no recording settings for this voice channel (this run was not started by the Worker with /start-recording or a scheduled meeting, and TEAM_CONFIG has no entry for it), so the bot does not know where to post');
   }
   // save / post come from /recording setup name:Default (default: both on). A hand-run with TEAM_CONFIG always saves and posts.
   const save = team ? team.save !== false : true;
@@ -79,6 +81,8 @@ export function parseSessionConfig(env, remote = null) {
     sessionId,
     team: {
       name: String(team.name || 'Team'),
+      // No name from the Worker (or TEAM_CONFIG): record.mjs uses the voice channel's own name once it has fetched the channel.
+      nameFromChannel: !team.name,
       transcriptChannelId: post ? String(team.transcriptChannelId) : '',
       save,
       post,
@@ -86,6 +90,8 @@ export function parseSessionConfig(env, remote = null) {
       backupChannelId: team.backupChannelId ? String(team.backupChannelId) : '',
       glossary: String(team.glossary || ''),
       language: String(team.language || 'en'),
+      // Dates and times in the transcript, its heading and the summary are shown in this zone (UTC when unknown or invalid).
+      timezone: safeTimeZone(team.timezone),
       // Named recording setup (/recording setup). Each '' when unused; none of them applies while posting is off.
       summaryChannelId: post && team.summaryChannelId ? String(team.summaryChannelId) : '',
       linkChannelId: post && team.linkChannelId ? String(team.linkChannelId) : '',

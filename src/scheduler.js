@@ -7,7 +7,7 @@
 //    it is marked 'skipped' instead of sending a misleading "starts in 5 minutes" message.
 //  - Retries with backoff for network errors / 5xx / rate limits; permanent errors
 //    (missing channel or permissions) fail immediately and show up in /upcoming-meetings.
-import { addDaysLocal } from './time.js';
+import { nextOccurrence } from './repeat.js';
 import {
   claimDueJobs,
   finishJob,
@@ -36,18 +36,16 @@ function isCurrent(job, meeting) {
   return expected === job.fire_at;
 }
 
-/** After a meeting's start job finishes (any outcome), roll it forward or mark it done. */
+/** After a meeting's start job finishes (any outcome), roll it forward to its next occurrence (src/repeat.js) or mark it done. */
+// A next meeting moved on its own (/update-meeting apply_to:next) is counted from the series' time it replaced (regular_start_at),
+// so the series goes on at its usual time and the move is forgotten.
 async function afterStart(db, meeting, nowSec) {
-  if (meeting.repeat !== 'weekly') {
+  const next = nextOccurrence(meeting.regular_start_at ?? meeting.start_at, meeting.repeat, meeting.timezone, nowSec);
+  if (next === null) {
     await updateMeeting(db, meeting.id, { status: 'done' }, nowSec);
     return;
   }
-  let next = meeting.start_at;
-  for (let i = 0; i < 600; i++) {
-    next = Math.floor(addDaysLocal(next * 1000, meeting.timezone, 7) / 1000);
-    if (next > nowSec) break;
-  }
-  await updateMeeting(db, meeting.id, { start_at: next }, nowSec);
+  await updateMeeting(db, meeting.id, { start_at: next, regular_start_at: null, gcal_instance_move: 0 }, nowSec);
   await replaceJobs(db, { ...meeting, start_at: next }, nowSec);
 }
 

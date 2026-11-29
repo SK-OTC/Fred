@@ -17,6 +17,7 @@
 
 import { CHAT_SCRIPT, CHAT_SCRIPT_HASH } from './chat-script.js';
 import { EDITOR_SCRIPT, EDITOR_SCRIPT_HASH } from './editor-script.js';
+import { localParts, safeTimeZone } from './time.js';
 
 export const SECURITY_HEADERS = {
   'Content-Type': 'text/html; charset=utf-8',
@@ -142,11 +143,15 @@ const hhmm = (sec) => {
 };
 export { hhmm };
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const dayLabel = (sec) => {
-  const d = new Date(sec * 1000);
-  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
+// Dates in the transcript's time zone (the meeting's, kept when it was saved; UTC for older transcripts).
+const dayLabel = (sec, tz) => {
+  const p = localParts(sec * 1000, safeTimeZone(tz));
+  return `${MONTHS[p.m - 1]} ${p.d}`;
 };
-const utcDay = (sec) => new Date(sec * 1000).toISOString().slice(0, 10);
+const localDay = (sec, tz) => {
+  const p = localParts(sec * 1000, safeTimeZone(tz));
+  return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`;
+};
 
 const ICON = (inner) => `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
 const PEOPLE = ICON('<circle cx="6" cy="5.5" r="2.3"/><path d="M1.8 13c.3-2.3 2-3.5 4.2-3.5s3.9 1.2 4.2 3.5"/><circle cx="11.5" cy="6.2" r="1.7"/><path d="M11.2 9.7c1.8 0 3 .9 3.3 2.8"/>');
@@ -243,6 +248,8 @@ ol li.d2{margin-left:2.2rem;list-style-type:lower-roman}
 em{font-style:italic}
 .chg{background:rgba(143,209,158,.12);box-shadow:-.5rem 0 0 rgba(143,209,158,.55);border-radius:3px}
 .notes.editing{outline:none;caret-color:var(--title);min-height:6rem}
+h1.title.editing{outline:none;caret-color:var(--title)}
+h1.title:empty::before{content:attr(data-placeholder);color:var(--placeholder)}
 .notes.editing:focus{outline:none}
 .notes.previewing{opacity:.95;cursor:default}
 .editbar{display:flex;justify-content:flex-end;min-height:1.2rem;margin:-2.4rem 0 1.2rem}
@@ -303,6 +310,39 @@ export function notesText(t) {
   return text;
 }
 
+export const FALLBACK_TITLE = 'Meeting summary';
+export const MAX_TITLE_CHARS = 150;
+
+/**
+ * The meeting's topic and the rest of the notes. The topic is the notes' first line when it is a plain line (not a heading, list
+ * item, quote, subtext or byline) of at most MAX_TITLE_CHARS characters, with more notes after it, separated by a blank line or
+ * followed directly by a heading: that is the shape the model writes since 2026-11-23 (title, blank line, **Topic** sections;
+ * pipeline/prompts.mjs) and the shape the /admin editor saves (title, blank line, notes). Older summaries start with a bold
+ * heading, and a one-line summary or a paragraph that runs on is not a title: the page then shows FALLBACK_TITLE and the notes
+ * are drawn whole, exactly as before.
+ * Returns { title: string|null, body, titleLine, bodyStart }: the line numbers (0-based) let a caller map changed lines.
+ */
+export function splitTitle(text) {
+  const lines = String(text ?? '').split('\n');
+  const none = { title: null, body: String(text ?? ''), titleLine: -1, bodyStart: 0 };
+  let i = 0;
+  while (i < lines.length && !lines[i].trim()) i++;
+  if (i >= lines.length) return none;
+  const first = lines[i].trim();
+  const plain =
+    !LINE_HEADING.test(first) && !LINE_HASH_HEADING.test(first) && !LINE_SUBTEXT.test(first) && !LINE_QUOTE.test(first) &&
+    !LINE_NUMBERED.test(first) && !LINE_BULLET.test(first) && !/^Summary written by /.test(first);
+  if (!plain || first.length > MAX_TITLE_CHARS) return none;
+  let j = i + 1;
+  while (j < lines.length && !lines[j].trim()) j++;
+  if (j >= lines.length) return none; // a single line is the whole summary, not a title
+  if (j === i + 1 && !(LINE_HEADING.test(lines[j]) || LINE_HASH_HEADING.test(lines[j]))) return none; // a paragraph runs on
+  return { title: first, body: lines.slice(j).join('\n'), titleLine: i, bodyStart: j };
+}
+
+/** The topic as plain text (for the browser tab and the editor): Discord's marks removed. */
+export const plainTitle = (title) => String(title ?? '').replace(/\*\*|__|~~|\*/g, '').trim();
+
 /** The people and date chips under the title (the same on both pages). */
 function chipsHtml(t) {
   let speakers = [];
@@ -314,7 +354,7 @@ function chipsHtml(t) {
   }
   return (
     (speakers.length ? `<span class="chip">${PEOPLE}${speakers.map(esc).join(', ')}</span>` : '') +
-    `<span class="chip">${CALENDAR}${esc(dayLabel(t.started_at))}</span>`
+    `<span class="chip">${CALENDAR}${esc(dayLabel(t.started_at, t.timezone))}</span>`
   );
 }
 
@@ -325,14 +365,17 @@ function chipsHtml(t) {
 export function transcriptPage(t, qa = { enabled: false }) {
 
   const shown = notesText(t);
-  const notes = shown ? renderNote(shown) : '<p>No summary is available for this meeting.</p>';
+  const { title, body } = splitTitle(shown);
+  const notes = shown ? renderNote(body) : '<p>No summary is available for this meeting.</p>';
   const chips = chipsHtml(t);
+  const heading = title ? inline(title) : FALLBACK_TITLE;
+  const tab = title ? plainTitle(title) || FALLBACK_TITLE : FALLBACK_TITLE;
 
   const note =
-    `<main class="note"><div class="article"><h1>Meeting summary</h1><div class="chips">${chips}</div>${notes}` +
-    `<p class="fine">Private link. Anyone who has this address can read this page${qa.enabled ? ' and ask questions about the meeting' : ''} until ${esc(utcDay(t.expires_at))}. Please do not share it outside your team.</p></div></main>`;
+    `<main class="note"><div class="article"><h1>${heading}</h1><div class="chips">${chips}</div>${notes}` +
+    `<p class="fine">Private link. Anyone who has this address can read this page${qa.enabled ? ' and ask questions about the meeting' : ''} until ${esc(localDay(t.expires_at, t.timezone))}. Please do not share it outside your team.</p></div></main>`;
 
-  if (!qa.enabled) return shell('Meeting summary', `<div class="layout solo">${note}</div>`);
+  if (!qa.enabled) return shell(tab, `<div class="layout solo">${note}</div>`);
 
   const max = Number(qa.maxChars) || 500;
   let thread = '';
@@ -351,7 +394,7 @@ export function transcriptPage(t, qa = { enabled: false }) {
     '<form class="ask" method="post" autocomplete="off"><label class="sr" for="q">Ask about the meeting</label>' +
     `<textarea id="q" name="q" rows="1" maxlength="${max}" required placeholder="Ask about the meeting...">${esc(qa.error ? qa.question ?? '' : '')}</textarea>` +
     `<button class="send" type="submit" aria-label="Ask">${ARROW_UP}</button></form></div></aside><script>${CHAT_SCRIPT}</script>`;
-  return shell('Meeting summary', `<div class="layout">${note}${chat}</div>`);
+  return shell(tab, `<div class="layout">${note}${chat}</div>`);
 }
 
 // The formatting toolbar (shown above a selection by src/editor-script.js). The commands are the browser's editing commands,
@@ -381,19 +424,21 @@ const TOOLBAR = [
  */
 export function adminPage(t, { notice = null, error = null, draft = null, max = 30_000, aiEnabled = false } = {}) {
   const current = draft ?? notesText(t);
+  // The topic is edited on its own line (the heading); the editor saves it back as the notes' first line (src/editor-script.js).
+  const { title, body } = splitTitle(current);
   const edited = Boolean(t.summary_edited);
   const version = Number(t.summary_version) || 0;
   const note =
     '<main class="note"><div class="article edit">' +
     '<div class="editbar"><span id="save-status" class="save" role="status" aria-live="polite"></span></div>' +
-    `<h1>Meeting summary</h1><div class="chips">${chipsHtml(t)}</div>` +
+    `<h1 id="title" class="title" data-placeholder="${FALLBACK_TITLE}">${title ? esc(plainTitle(title)) : ''}</h1><div class="chips">${chipsHtml(t)}</div>` +
     (notice ? `<p class="ok" role="status">${esc(notice)}</p>` : '') +
     (error ? `<p class="err" role="alert">${esc(error)}</p>` : '') +
     '<div id="conflict" class="bar" role="alert" hidden><span class="msg">This summary was changed somewhere else after you opened it, so your last change was not saved.</span>' +
     '<button class="btn" type="button" data-act="reload">Load their version</button><button class="btn primary" type="button" data-act="keep">Keep mine</button></div>' +
     '<div id="preview" class="bar" role="status" hidden><span class="msg"></span>' +
     '<button class="btn primary" type="button" data-act="accept">Accept</button><button class="btn" type="button" data-act="discard">Discard</button></div>' +
-    `<div id="notes" class="notes" data-version="${version}">${renderNote(current) || '<p><br></p>'}</div>` +
+    `<div id="notes" class="notes" data-version="${version}">${renderNote(body) || '<p><br></p>'}</div>` +
     `<div id="toolbar" class="toolbar" role="toolbar" aria-label="Formatting" hidden>${TOOLBAR}</div>` +
     '<noscript><p class="fine">Editing in place needs JavaScript. You can edit the notes as text instead:</p>' +
     '<form method="post" autocomplete="off"><label class="sr" for="summary">Summary</label>' +

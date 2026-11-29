@@ -72,9 +72,18 @@ test('routing ignores a leftover destination and an old per-voice-channel transc
   const settings = { save: true, post: true, destination: DEST }; // a stale field, as an older caller might still pass
   const setup = { transcript_channel_id: OLD_TXT, backup_channel_id: null };
   assert.equal(resolveTranscriptTarget({ settings, setup, session: { start_channel_id: START } }).channelId, START);
-  assert.equal(resolveRouting({ settings, setup, session: { start_channel_id: START } }).privateChannelId, START);
-  // the recording setup's private channel (fixed on the session when it started) is what wins
-  assert.equal(resolveRouting({ settings, setup, session: { start_channel_id: START, private_channel_id: DEST } }).privateChannelId, DEST);
+  assert.equal(resolveRouting({ settings, setup, session: { setup_name: 'Sales', start_channel_id: START } }).privateChannelId, START);
+  // the named recording setup's private channel (fixed on the session when it started) is what wins
+  assert.equal(resolveRouting({ settings, setup, session: { setup_name: 'Sales', start_channel_id: START, private_channel_id: DEST } }).privateChannelId, DEST);
+});
+
+test('resolveRouting: the Default setup never posts in a channel, even with a private channel saved before 2026-11-29', () => {
+  const on = { save: true, post: true };
+  for (const setup_name of ['Default', 'default', null, undefined, '']) {
+    const r = resolveRouting({ settings: on, session: { setup_name, start_channel_id: START, private_channel_id: DEST, summary_channel_id: DEST } });
+    assert.deepEqual([r.dmOnly, r.post, r.privateChannelId, r.summaryChannelId, r.linkChannelId, r.save], [true, false, null, null, null, true], String(setup_name));
+  }
+  assert.equal(resolveRouting({ settings: on, session: { setup_name: 'Sales', start_channel_id: START } }).dmOnly, false, 'a named setup posts');
 });
 
 test('resolveTranscriptTarget: with posting off nothing is posted, whatever channels are known; save is carried through', () => {
@@ -84,30 +93,30 @@ test('resolveTranscriptTarget: with posting off nothing is posted, whatever chan
   assert.equal(resolveRouting({ settings: { save: true, post: false }, setup: null, session: { start_channel_id: START, private_channel_id: DEST } }).privateChannelId, null);
 });
 
-// ---------- save / post on /recording setup name:Default ----------
+// ---------- post on /recording setup name:Default (saving is always on) ----------
 
-test('/recording setup name:Default with no options shows the save/post switches and changes nothing', async () => {
+test('/recording setup name:Default with no options shows the post switch and changes nothing; there is no save switch', async () => {
   const t = setup();
   const r = await t.run(defaults());
   assert.equal(r.data.flags & 64, 64, 'private');
-  assert.match(r.data.content, /Save \(whole server\): \*\*on\*\*/);
-  assert.match(r.data.content, /Post \(whole server\): \*\*on\*\*/);
-  assert.match(r.data.content, /Transcript file: the channel where the recording is started/);
+  assert.doesNotMatch(r.data.content, /Save \(whole server\)/, 'saving is always on, so it is not shown as a setting');
+  assert.match(r.data.content, /Post \(named setups, whole server\): \*\*on\*\*/);
+  assert.match(r.data.content, /Nothing is posted in a channel: the transcript file, the summary and its link are sent in a private message/);
   assert.equal(settingsRows(t.db), 0);
   assert.equal(namedRows(t.db).length, 0);
 });
 
-test('save/post are for people with Manage Server only', async () => {
+test('post is for people with Manage Server only', async () => {
   const t = setup();
   const r = await t.run(defaults({ post: false }, { user: MEMBER, perms: '0' }));
   assert.match(r.data.content, /Manage Server/);
   assert.equal(settingsRows(t.db), 0);
 });
 
-test('save/post on a setup other than Default are refused, and nothing is saved', async () => {
+test('post on a setup other than Default is refused, and nothing is saved', async () => {
   const t = setup();
   await saveNamedSetup(t.db, { guildId: GUILD, name: 'Sales', createdBy: ADMIN }, NOW);
-  for (const opts of [{ post: false }, { save: false }, { save: true, private_channel: DEST }]) {
+  for (const opts of [{ post: false }, { post: true, private_channel: DEST }]) {
     const r = await t.run(setupCmd({ name: 'Sales', ...opts }));
     assert.match(r.data.content, /apply to the whole server, so they are set on the Default setup/, JSON.stringify(opts));
   }
@@ -117,19 +126,16 @@ test('save/post on a setup other than Default are refused, and nothing is saved'
   assert.equal(t.discord.posts.length, 0);
 });
 
-test('saving and posting cannot both be off (the recordings would be thrown away)', async () => {
+test('saving is always on: there is no save option, and a save:false left over in the database is read as on', async () => {
   const t = setup();
-  const r = await t.run(defaults({ save: false, post: false }));
-  assert.match(r.data.content, /cannot both be off/);
-  assert.equal(settingsRows(t.db), 0);
-  // turning one off when the other is already off is refused too
-  await t.run(defaults({ save: false }));
-  assert.match((await t.run(defaults({ post: false }))).data.content, /cannot both be off/);
-  assert.deepEqual(await getTranscriptSettings(t.db, GUILD), { save: false, post: true, custom: true });
-  // ...also when it comes with a channel change: nothing is posted or saved
-  assert.match((await t.run(defaults({ post: false, private_channel: DEST }))).data.content, /cannot both be off/);
-  assert.equal(t.discord.posts.length, 0);
-  assert.equal(namedRows(t.db).length, 0);
+  // an old command with save:false (Discord no longer offers it) changes nothing about saving
+  await t.run(defaults({ save: false, post: false }));
+  assert.equal((await getTranscriptSettings(t.db, GUILD)).save, true);
+  // a row written before migration 0020 with save = 0
+  t.db.sql(`UPDATE transcript_settings SET save = 0 WHERE guild_id = '${GUILD}'`);
+  assert.equal((await getTranscriptSettings(t.db, GUILD)).save, true, 'the column is no longer read');
+  await saveTranscriptSettings(t.db, GUILD, { save: false, post: true }, ADMIN, NOW);
+  assert.equal(t.db.sql(`SELECT save FROM transcript_settings WHERE guild_id = '${GUILD}'`)[0].save, 1, 'and it is always written as 1');
 });
 
 test('post off with save on is allowed, says who gets the link, and does not create a saved Default setup', async () => {
@@ -137,28 +143,25 @@ test('post off with save on is allowed, says who gets the link, and does not cre
   const r = await t.run(defaults({ post: false }));
   assert.match(r.data.content, /Saved\./);
   assert.match(r.data.content, /private message to the person who started the recording/);
-  assert.match(r.data.content, /scheduled meeting has no such person/);
-  assert.deepEqual(await getTranscriptSettings(t.db, GUILD), { save: true, post: false, custom: true });
+  assert.match(r.data.content, /for a scheduled meeting: the meeting's creator/);
+  assert.deepEqual(await getTranscriptSettings(t.db, GUILD), { save: true, post: false, glossary: '', language: 'en', timezone: null, custom: true });
   assert.equal(namedRows(t.db).length, 0, 'the Default stays built in');
-  assert.match((await t.run(defaults())).data.content, /built in: nothing saved yet/);
+  assert.match((await t.run(defaults())).data.content, /Post \(named setups, whole server\): \*\*off\*\*/);
   // the switch is written with no destination
   assert.equal(t.db.sql('SELECT destination_channel_id FROM transcript_settings')[0].destination_channel_id, null);
 });
 
-test('save/post together with a channel on Default: the channel is checked first, then both are saved', async () => {
-  const t = setup();
-  const r = await t.run(defaults({ private_channel: DEST, save: false }));
-  assert.match(r.data.content, /Saved the recording setup/);
-  assert.match(r.data.content, /Save \(whole server\): \*\*off\*\*/);
-  assert.deepEqual(t.discord.posts.map((p) => p.channelId), [DEST]);
-  assert.equal(namedRows(t.db)[0].private_channel_id, DEST);
-  assert.deepEqual(await getTranscriptSettings(t.db, GUILD), { save: false, post: true, custom: true });
-
-  const refused = setup();
-  refused.discord.postMessage = async () => ({ ok: false, error: 'HTTP 403' });
-  assert.match((await refused.run(defaults({ private_channel: DEST, post: false }))).data.content, /Nothing was saved/);
-  assert.equal(settingsRows(refused.db), 0, 'a failed channel check saves neither the setup nor the switches');
-  assert.equal(namedRows(refused.db).length, 0);
+test('a channel on the Default is refused (it has no channels), with or without other options; nothing is saved or posted', async () => {
+  for (const opts of [{ private_channel: DEST }, { summary_channel: DEST }, { private_channel: DEST, post: false }, { clear: 'private_channel' }, { clear: 'all' }]) {
+    const t = setup();
+    const r = await t.run(defaults(opts));
+    assert.match(r.data.content, /The Default setup has no channels/, JSON.stringify(opts));
+    assert.match(r.data.content, /make a named setup/);
+    assert.match(r.data.content, /Nothing was saved/);
+    assert.equal(settingsRows(t.db), 0, 'not even the post switch');
+    assert.equal(namedRows(t.db).length, 0);
+    assert.equal(t.discord.posts.length, 0);
+  }
 });
 
 test('a named setup shows a note when posting is off for the whole server', async () => {
@@ -168,68 +171,76 @@ test('a named setup shows a note when posting is off for the whole server', asyn
   assert.match((await t.run(setupCmd({ name: 'Sales' }))).data.content, /posting is off for the whole server/);
 });
 
-test('describeSettings explains save off + post on (summary posted in full, no link)', () => {
-  assert.match(describeSettings({ save: false, post: true }), /posted in full/);
+test('describeSettings: post off says who gets the link; post on adds no note; saving is never offered as a setting', () => {
+  assert.match(describeSettings({ save: true, post: false }), /private message to the person who started the recording/);
+  assert.match(describeSettings({ save: true, post: false }), /meeting's creator/);
   assert.doesNotMatch(describeSettings({ save: true, post: true }), /private message|posted in full/);
+  assert.doesNotMatch(describeSettings({ save: true, post: true }), /Save \(whole server\)/);
 });
 
 // ---------- the settings reach the recorder ----------
 
-test('/start-recording remembers the channel it was typed in, and says where the results will go', async () => {
+test('/start-recording remembers the channel it was typed in, and says the results are sent privately', async () => {
+  const DM_ONLY = /Nothing is posted in a channel: the transcript file, the summary and its link are sent to you in a private message \(you can share them wherever you like\) a few minutes after it leaves/;
   const t = setup();
   const r = await t.run(slash('start-recording', {}, { perms: '0' }));
-  assert.match(r.data.content, new RegExp(`go to <#${START}> a few minutes after it leaves`));
+  assert.match(r.data.content, DM_ONLY);
   const [s] = t.db.sql('SELECT * FROM recording_sessions');
   assert.equal(s.start_channel_id, START);
   assert.equal(s.started_by, ADMIN);
+  assert.equal(s.setup_name, 'Default');
 
   const withDefault = setup();
-  await setDefaultPrivate(withDefault.db, DEST);
-  assert.match((await withDefault.run(slash('start-recording'))).data.content, new RegExp(`go to <#${DEST}>`));
-
-  const old = setup({ oldTranscript: OLD_TXT });
-  await saveTranscriptSettings(old.db, GUILD, { save: true, post: true }, ADMIN, NOW);
-  old.db.sql(`UPDATE transcript_settings SET destination_channel_id = '${DEST}'`); // a leftover value no longer read
-  assert.match((await old.run(slash('start-recording'))).data.content, new RegExp(`go to <#${START}>`));
+  await setDefaultPrivate(withDefault.db, DEST); // a private channel saved on the Default before it became private-only
+  assert.match((await withDefault.run(slash('start-recording'))).data.content, DM_ONLY);
 
   const noPost = setup();
   await saveTranscriptSettings(noPost.db, GUILD, { save: true, post: false }, ADMIN, NOW);
-  assert.match((await noPost.run(slash('start-recording'))).data.content, /Nothing is posted to a channel: the summary link is sent to you in a private message/);
+  assert.match((await noPost.run(slash('start-recording'))).data.content, DM_ONLY);
 });
 
-test('config endpoint: no options -> the start channel, save and post on; the starter is the one to message', async () => {
+test('config endpoint: /start-recording (the Default) -> nothing posted, the starter is messaged; save is always on', async () => {
   const t = setup();
   await t.run(slash('start-recording'));
   const [s] = t.db.sql('SELECT id FROM recording_sessions');
   assert.deepEqual(await config(t.db, s.id), {
-    voice_channel_id: VC, guild_id: GUILD, name: 'Design', transcript_channel_id: START, save: true, post: true, dm_user_id: ADMIN, backup_channel_id: null, glossary: '', language: 'en',
+    voice_channel_id: VC, guild_id: GUILD, name: null, transcript_channel_id: null, save: true, post: false, dm_user_id: ADMIN, backup_channel_id: null, glossary: '', language: 'en', timezone: 'UTC',
     summary_channel_id: null, link_channel_id: null, audio_channel_id: null, setup_name: 'Default', // /start-recording uses the Default setup
   });
 });
 
-test('config endpoint: the Default private channel, post off and save off each come through; old channels are ignored', async () => {
+test('config endpoint: a private channel left on the Default and old channels are ignored; save is always on', async () => {
   const dest = setup({ oldTranscript: OLD_TXT });
   await setDefaultPrivate(dest.db, DEST);
   await dest.run(slash('start-recording'));
-  assert.equal((await config(dest.db, dest.db.sql('SELECT id FROM recording_sessions')[0].id)).transcript_channel_id, DEST);
+  const d = await config(dest.db, dest.db.sql('SELECT id FROM recording_sessions')[0].id);
+  assert.deepEqual([d.transcript_channel_id, d.post, d.dm_user_id], [null, false, ADMIN]);
 
   const older = setup({ oldTranscript: OLD_TXT });
   older.db.sql(`INSERT INTO transcript_settings (guild_id, save, post, destination_channel_id, updated_by, updated_at) VALUES ('${GUILD}', 1, 1, '${DEST}', 'a', 1)`);
   await older.run(slash('start-recording'));
-  assert.equal((await config(older.db, older.db.sql('SELECT id FROM recording_sessions')[0].id)).transcript_channel_id, START, 'neither old channel is read any more');
+  assert.equal((await config(older.db, older.db.sql('SELECT id FROM recording_sessions')[0].id)).transcript_channel_id, null, 'neither old channel is read any more');
 
-  const off = setup();
-  await setDefaultPrivate(off.db, DEST);
-  await saveTranscriptSettings(off.db, GUILD, { save: true, post: false }, ADMIN, NOW);
-  await off.run(slash('start-recording'));
-  const c = await config(off.db, off.db.sql('SELECT id FROM recording_sessions')[0].id);
-  assert.deepEqual([c.transcript_channel_id, c.post, c.save, c.dm_user_id], [null, false, true, ADMIN]);
+  const oldNoSave = setup();
+  await saveTranscriptSettings(oldNoSave.db, GUILD, { post: true }, ADMIN, NOW);
+  oldNoSave.db.sql('UPDATE transcript_settings SET save = 0'); // written before saving became always on
+  await oldNoSave.run(slash('start-recording'));
+  const n = await config(oldNoSave.db, oldNoSave.db.sql('SELECT id FROM recording_sessions')[0].id);
+  assert.equal(n.save, true, 'the recorder is always told to save');
+});
 
-  const noSave = setup();
-  await saveTranscriptSettings(noSave.db, GUILD, { save: false, post: true }, ADMIN, NOW);
-  await noSave.run(slash('start-recording'));
-  const n = await config(noSave.db, noSave.db.sql('SELECT id FROM recording_sessions')[0].id);
-  assert.deepEqual([n.transcript_channel_id, n.post, n.save], [START, true, false]);
+test("config endpoint: a scheduled recording's results go privately to the meeting's creator", async () => {
+  const t = setup();
+  const CREATOR = '700000000000000003';
+  const [m] = t.db.sql(`INSERT INTO meetings (guild_id, name, name_key, channel_id, timezone, start_at, created_by, created_at, updated_at) VALUES ('${GUILD}', 'Standup', 'standup', '${START}', 'UTC', ${NOW + 3600}, '${CREATOR}', ${NOW}, ${NOW}) RETURNING id`);
+  t.db.sql(`INSERT INTO recording_sessions (id, voice_channel_id, guild_id, started_by, meeting_id, start_channel_id, setup_name, status, created_at, updated_at) VALUES ('sched5678', '${VC}', '${GUILD}', 'scheduled', ${m.id}, '${START}', 'Default', 'starting', ${NOW}, ${NOW})`);
+  const c = await config(t.db, 'sched5678');
+  assert.deepEqual([c.dm_user_id, c.post, c.transcript_channel_id], [CREATOR, false, null]);
+
+  // a meeting in another server is never trusted for the recipient
+  const [other] = t.db.sql(`INSERT INTO meetings (guild_id, name, name_key, channel_id, timezone, start_at, created_by, created_at, updated_at) VALUES ('888888888888888888', 'X', 'x', '${START}', 'UTC', ${NOW + 3600}, '${CREATOR}', ${NOW}, ${NOW}) RETURNING id`);
+  t.db.sql(`INSERT INTO recording_sessions (id, voice_channel_id, guild_id, started_by, meeting_id, status, created_at, updated_at) VALUES ('sched9999', '${VOICE_OTHER}', '${GUILD}', 'scheduled', ${other.id}, 'starting', ${NOW}, ${NOW})`);
+  assert.equal((await config(t.db, 'sched9999')).dm_user_id, null);
 });
 
 test('config endpoint: a scheduled session has nobody to message', async () => {
@@ -315,4 +326,34 @@ test('migration 0017 moves the destination into the Default setup, keeps live re
 
   const s = Object.fromEntries(rows('SELECT id, private_channel_id FROM recording_sessions').map((r) => [r.id, r.private_channel_id]));
   assert.deepEqual(s, { live1: D1, live4: T4, live4b: null, kept: OWN, ended: null });
+});
+
+test('migration 0021 clears the Default setup channels, first copying them into named setups that left theirs blank', () => {
+  const db = new DatabaseSync(':memory:');
+  migrateBefore(db, '0021');
+  const [G1, G2, G3] = ['210000000000000001', '210000000000000002', '210000000000000003'];
+  const [P1, S1, OWN, OWN_S, P3] = ['3100000000000000a1', '3100000000000000a2', '3100000000000000a3', '3100000000000000a4', '3100000000000000a5'];
+  const named = (g, name, priv = null, summary = null) =>
+    db.exec(`INSERT INTO named_recording_setups (guild_id, name, name_key, private_channel_id, summary_channel_id, link_channel_id, audio, created_by, created_at, updated_at)
+             VALUES ('${g}', '${name}', '${name.toLowerCase()}', ${priv ? `'${priv}'` : 'NULL'}, ${summary ? `'${summary}'` : 'NULL'}, NULL, 0, 'a', 5, 6)`);
+  named(G1, 'Default', P1, S1);
+  named(G1, 'Blank'); // both blank: gets both of the Default's channels
+  named(G1, 'Own', OWN, OWN_S); // its own channels: untouched
+  named(G1, 'Half', OWN); // its own private channel, blank summary: only the summary is filled
+  named(G2, 'Solo'); // a server with no saved Default: untouched
+  named(G3, 'Default', P3); // a Default with only a private channel
+  named(G3, 'Team'); // gets the private channel; the summary stays blank (it goes with the transcript, as before)
+  migrate(db, '0021');
+  const rows = Object.fromEntries(db.prepare('SELECT guild_id, name, private_channel_id, summary_channel_id FROM named_recording_setups').all().map((r) => [`${r.guild_id.slice(-1)}:${r.name}`, [r.private_channel_id, r.summary_channel_id]]));
+  assert.deepEqual(rows, {
+    '1:Default': [null, null],
+    '1:Blank': [P1, S1],
+    '1:Own': [OWN, OWN_S],
+    '1:Half': [OWN, S1],
+    '2:Solo': [null, null],
+    '3:Default': [null, null],
+    '3:Team': [P3, null],
+  });
+  migrate(db, '0021'); // running it again changes nothing
+  assert.deepEqual(db.prepare("SELECT private_channel_id FROM named_recording_setups WHERE name = 'Blank'").get().private_channel_id, P1);
 });

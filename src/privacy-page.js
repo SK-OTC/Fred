@@ -68,9 +68,10 @@ export function privacyPage({ contactEmail = null } = {}) {
     '</ul>' +
     '<p>All of this is kept in the bot\'s database, which is hosted on Cloudflare.</p>' +
     '<h2>Recordings, transcripts and summaries</h2>' +
-    '<p>This happens only when a person in the team starts a recording, or when a scheduled meeting is set to start one in a voice channel the team\'s admins have set up. The bot renames itself <code>[REC]</code> and posts a notice in the voice channel when it joins.</p>' +
+    '<p>This happens only when a person in the team starts a recording, or when a scheduled meeting is set to start one in a voice channel. The bot can only join voice channels that the server\'s Discord permissions let it join. The bot renames itself <code>[REC]</code> and posts a notice in the voice channel when it joins.</p>' +
     '<ul>' +
-    '<li>The audio is processed on a temporary GitHub Actions machine and deleted when that run ends. If the server has chosen a backup channel, the audio files are posted there in Discord. If the machine cannot transcribe some audio (for example it is too slow), that audio is sent to Groq\'s speech-to-text service.</li>' +
+    '<li>The audio is processed on a temporary GitHub Actions machine and deleted when that run ends. The audio files are not posted in Discord. If the machine cannot transcribe some audio (for example it is too slow), that audio is sent to Groq\'s speech-to-text service.</li>' +
+    '<li>Unless the server picked another recording setup for the meeting, the transcript file, the summary and its link are not posted in a channel: they are sent in a private Discord message to the person who started the recording (for a scheduled meeting, the person who created the meeting), who decides whether to share them.</li>' +
     '<li>The transcript text is sent to Cloudflare Workers AI (or to Groq if Cloudflare cannot answer) to write a summary and to answer questions about the meeting.</li>' +
     '<li>The transcript, the summary and the speakers\' Discord display names are stored in the database. The summary can be opened on a private web page. Anyone who has that page\'s link can read the summary, ask questions about the meeting and edit the summary, so the link should be shared only with the team. Links stop working after 30 days by default.</li>' +
     '</ul>' +

@@ -27,13 +27,24 @@ export const EDITOR_SCRIPT = `
   var notes = document.getElementById('notes');
   if (!notes || !window.fetch || !window.DOMParser || !document.execCommand || !window.getSelection) return;
   var domToText = ${DOM_TO_TEXT_SOURCE};
+  // The meeting's topic is the heading, edited on its own (one line, plain text). It is saved as the notes' first line, with a
+  // blank line before the rest, which is how the reader page finds it again (splitTitle in src/share-page.js).
+  var titleEl = document.getElementById('title');
+  function titleText() {
+    return titleEl ? String(titleEl.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+  }
+  function fullText() {
+    var t = titleText();
+    var b = domToText(notes);
+    return t ? t + (b ? '\\n\\n' + b : '') : b;
+  }
 
   var status = document.getElementById('save-status');
   var toolbar = document.getElementById('toolbar');
   var conflictBar = document.getElementById('conflict');
   var previewBar = document.getElementById('preview');
   var version = Number(notes.getAttribute('data-version')) || 0;
-  var lastSaved = domToText(notes);
+  var lastSaved = fullText();
   var timer = null;
   var retryTimer = null;
   var saving = false;
@@ -55,11 +66,17 @@ export const EDITOR_SCRIPT = `
   }
   function editable(on) {
     notes.setAttribute('contenteditable', on ? 'true' : 'false');
+    if (titleEl) titleEl.setAttribute('contenteditable', on ? 'true' : 'false');
   }
 
   editable(true);
   notes.setAttribute('spellcheck', 'true');
   notes.classList.add('editing');
+  if (titleEl) {
+    titleEl.setAttribute('spellcheck', 'true');
+    titleEl.setAttribute('aria-label', 'Meeting topic');
+    titleEl.classList.add('editing');
+  }
   try { document.execCommand('defaultParagraphSeparator', false, 'p'); } catch (e) {}
   try { document.execCommand('styleWithCSS', false, false); } catch (e) {}
   lockHashes();
@@ -103,7 +120,7 @@ export const EDITOR_SCRIPT = `
     clearTimeout(timer);
     if (paused) return;
     if (saving) { again = true; return; }
-    var text = domToText(notes);
+    var text = fullText();
     if (text === lastSaved && force !== true) { setStatus('All changes saved', 'ok'); return; }
     if (!text.trim()) { setStatus('The summary cannot be empty, so this was not saved.', 'bad'); return; }
     saving = true;
@@ -125,7 +142,7 @@ export const EDITOR_SCRIPT = `
     paused = true;
     setStatus('Not saved', 'bad');
     conflictBar.hidden = false;
-    conflictBar.querySelector('[data-act="reload"]').onclick = function () { lastSaved = domToText(notes); location.reload(); };
+    conflictBar.querySelector('[data-act="reload"]').onclick = function () { lastSaved = fullText(); location.reload(); };
     conflictBar.querySelector('[data-act="keep"]').onclick = function () {
       version = Number(latest) || 0;
       paused = false;
@@ -134,9 +151,22 @@ export const EDITOR_SCRIPT = `
     };
   }
   notes.addEventListener('input', schedule);
+  if (titleEl) {
+    titleEl.addEventListener('input', schedule);
+    // One line: Enter moves on to the notes instead of starting a second heading.
+    titleEl.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); notes.focus(); }
+    });
+    titleEl.addEventListener('paste', function (e) {
+      e.preventDefault();
+      var t = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+      if (t) document.execCommand('insertText', false, t.replace(/\\s+/g, ' ').trim());
+    });
+    titleEl.addEventListener('drop', function (e) { e.preventDefault(); });
+  }
   var previewOpen = false;
   window.addEventListener('beforeunload', function (e) {
-    if (saving || previewOpen || domToText(notes) !== lastSaved) { e.preventDefault(); e.returnValue = ''; }
+    if (saving || previewOpen || fullText() !== lastSaved) { e.preventDefault(); e.returnValue = ''; }
   });
 
   // ---------- formatting ----------
@@ -281,23 +311,33 @@ export const EDITOR_SCRIPT = `
     var holder = doc.getElementById('p');
     notes.innerHTML = '';
     Array.prototype.forEach.call(holder.childNodes, function (n) { notes.appendChild(document.importNode(n, true)); });
+    // The proposed topic goes in the heading (the server sends it apart from the notes), highlighted when it changed.
+    var titleBefore = titleEl ? titleEl.textContent : '';
+    if (titleEl) {
+      titleEl.textContent = String(j.title || '');
+      if (j.titleChanged) titleEl.classList.add('chg');
+    }
     editable(false);
     notes.classList.add('previewing');
     previewBar.querySelector('.msg').textContent = countText(j) + '. Accept to keep them, or discard.';
     previewBar.hidden = false;
-    var first = notes.querySelector('.chg') || previewBar;
+    var first = (titleEl && j.titleChanged ? titleEl : null) || notes.querySelector('.chg') || previewBar;
     first.scrollIntoView({ block: 'center', behavior: 'smooth' });
     function finish(kept) {
       previewOpen = false;
       previewBar.hidden = true;
       notes.classList.remove('previewing');
+      if (titleEl) {
+        titleEl.classList.remove('chg');
+        if (!kept) titleEl.textContent = titleBefore;
+      }
       if (kept) notes.querySelectorAll('.chg').forEach(function (n) { n.classList.remove('chg'); });
       else notes.innerHTML = before;
       lockHashes();
       editable(true);
       paused = false;
       say('fine', kept ? 'Accepted. Saving...' : 'Discarded. The notes are as they were.');
-      if (domToText(notes) !== lastSaved) save();
+      if (fullText() !== lastSaved) save();
     }
     previewBar.querySelector('[data-act="accept"]').onclick = function () { finish(true); };
     previewBar.querySelector('[data-act="discard"]').onclick = function () { finish(false); };
@@ -307,7 +347,7 @@ export const EDITOR_SCRIPT = `
     if (busy || paused || !q) return;
     // Save what was typed in the last moments first (the timer would be cancelled by the proposal), so it is never lost.
     clearTimeout(timer);
-    if (domToText(notes) !== lastSaved) save();
+    if (fullText() !== lastSaved) save();
     busy = true;
     aside.classList.add('busy');
     editable(false);
@@ -323,7 +363,7 @@ export const EDITOR_SCRIPT = `
       aside.classList.remove('busy');
       if (!paused) editable(true);
     }
-    post({ ai: q, summary: domToText(notes) }).then(function (j) {
+    post({ ai: q, summary: fullText() }).then(function (j) {
       dots.remove();
       done();
       if (!j.ok) { say('err', j.error || 'Something went wrong. Please try again.'); box.value = q; return; }
@@ -344,4 +384,4 @@ export const EDITOR_SCRIPT = `
 `;
 
 // base64 SHA-256 of EDITOR_SCRIPT, for the Content-Security-Policy. Checked by test/editor.test.js.
-export const EDITOR_SCRIPT_HASH = 'sha256-LNk1pt+GTN0qMnvz94ZBwP5p28XwRM5F3bmm/Di8Wck=';
+export const EDITOR_SCRIPT_HASH = 'sha256-D+CJptf2IRM6X10Qu8LpfOuiVjEfkOKg4qYTQQe9bxo=';

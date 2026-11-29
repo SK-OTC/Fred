@@ -129,21 +129,32 @@ test('save off + post on: the summary is posted in full (no link exists), nothin
   assert.ok(!msgs.join('\n').includes('https://'));
 });
 
-test('post off + save on: nothing goes to a channel; the starter gets one private message with the summary and link', opt, async () => {
+test('post off + save on (the Default setup): nothing goes to a channel; the starter privately gets the transcript file, then the summary and link', opt, async () => {
   const { result, events, payload } = await run({ team: { post: false, transcriptChannelId: '', dmUserId: STARTER } });
   assert.equal(result.ok, true);
-  assert.deepEqual(types(events), ['upload', 'dm']);
+  assert.deepEqual(types(events), ['dm', 'upload', 'dm']);
+  assert.match(events[0].file, /^transcript-.+\.txt$/, 'the transcript file comes first, privately');
+  assert.match(events[0].text, /meeting transcript/);
+  assert.equal(result.fileSentTo, 'dm');
+  assert.equal(result.lost, false);
   assert.equal(payload.post_channel_id, VC, 'with nothing posted, the voice channel id stands in');
   assert.equal(payload.transcript_message_id, null);
-  const dm = events[1].text;
+  const dm = events[2].text;
   assert.ok(dm.includes(`<${URL_}>`));
   assert.ok(dm.length <= 2000);
+  assert.equal(events[2].file, undefined, 'the file is not sent twice');
+});
+
+test('post off, private messages closed and the save failing: the run reports the transcript as lost', opt, async () => {
+  const { result } = await run({ team: { post: false, transcriptChannelId: '', dmUserId: STARTER }, dmFails: true, upload: 'fail' });
+  assert.equal(result.stored, false);
+  assert.equal(result.lost, true);
 });
 
 test('post off + save on with nobody to message (a scheduled start): it is still saved, nothing is sent, and the log says why', opt, async () => {
   const { result, events } = await run({ team: { post: false, transcriptChannelId: '', dmUserId: '' } });
   assert.deepEqual(types(events), ['upload']);
-  assert.ok(result.notes.some((n) => /nobody started this recording/.test(n)));
+  assert.ok(result.notes.some((n) => /nobody to send the results to privately/.test(n)));
   assert.equal(result.stored, true);
 });
 
@@ -169,7 +180,8 @@ test('post off and the save failing: the starter is told and gets the transcript
   const { events } = await run({ team: { post: false, transcriptChannelId: '', dmUserId: STARTER }, upload: 'fail' });
   const dms = events.filter((e) => e.type === 'dm');
   assert.ok(dms.some((d) => !d.file && /could not be saved/.test(d.text ?? '')), 'the starter is told it was not saved');
-  assert.ok(dms.some((d) => d.file?.startsWith('transcript-')), 'the transcript file itself');
+  assert.equal(dms.filter((d) => d.file?.startsWith('transcript-')).length, 1, 'the transcript file itself, once');
+  assert.ok(dms.some((d) => /sent to you above is the only copy/.test(d.text ?? '')), 'and it says the file above is the only copy');
   assert.ok(!types(events).includes('postTranscript'));
 });
 
@@ -179,6 +191,8 @@ test('a private message that cannot be delivered (the person blocks DMs) never f
   assert.equal(result.stored, true);
   assert.deepEqual(types(events), ['upload']);
   assert.ok(result.notes.includes('could not deliver the summary message'));
+  assert.ok(result.notes.some((n) => /could not send the transcript file privately/.test(n)));
+  assert.equal(result.lost, false, 'saved, so not lost');
   assert.ok(!JSON.stringify(result.notes).includes(URL_), 'a note never contains the link');
 });
 
@@ -311,21 +325,13 @@ test('named setup: a link channel that IS the private channel posts no link (the
   assert.ok(!events.some((e) => e.type === 'postLink'));
 });
 
-test('named setup with audio: audio goes to the setup\'s private channel, never to the backup channel or the summary/link channels', opt, async () => {
-  const { events } = await run({ named: true, team: { ...NAMED, audioChannelId: CHANNEL, backupChannelId: '888888888888888888' } });
-  const audio = events.filter((e) => e.type === 'audio');
-  assert.equal(audio.length, 1);
-  assert.match(audio[0].text, /Audio backup for transcript/);
-  assert.ok(!events.some((e) => e.type === 'backup'), 'not the backup channel');
+test('audio is never sent (the owner, 2026-11-29), even with an audio channel or a backup channel saved earlier', opt, async () => {
+  const { result, events } = await run({ named: true, team: { ...NAMED, audioChannelId: CHANNEL, backupChannelId: '888888888888888888' } });
+  assert.ok(!events.some((e) => e.type === 'audio' || e.type === 'backup'), 'no audio anywhere');
+  assert.ok(!result.notes.some((n) => /audio backup failed/.test(n)), 'and no audio step to fail');
 });
 
-test('named setup with audio but a broken audio channel: the failure is noted and the audio is not sent anywhere else', opt, async () => {
-  const { result, events } = await run({ named: true, team: { ...NAMED, audioChannelId: CHANNEL, backupChannelId: '888888888888888888' }, audioFails: true });
-  assert.ok(!events.some((e) => e.type === 'backup' || e.type === 'audio'));
-  assert.ok(result.notes.some((n) => /audio backup failed/.test(n)));
-});
-
-test('named setup while posting is off: the summary and link channels are not used; the starter gets the summary privately as before', opt, async () => {
+test('named setup while posting is off: the summary and link channels are not used; the starter gets the file and the summary privately', opt, async () => {
   const { events } = await run({ named: true, team: { ...NAMED, post: false, transcriptChannelId: '', summaryChannelId: '', linkChannelId: '', dmUserId: STARTER } });
-  assert.deepEqual(types(events), ['upload', 'dm']);
+  assert.deepEqual(types(events), ['dm', 'upload', 'dm']);
 });

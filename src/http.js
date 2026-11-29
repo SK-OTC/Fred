@@ -17,7 +17,7 @@ import { applyReplacements, buildEditMessages, changedLines, editOutputTokens, p
 import { embedIfDue, semanticHits } from './semantic.js';
 import { cleanSummaryEdit, clearSummaryEdit, saveSummaryEdit } from './recording-store.js';
 import { PRIVACY_HEADERS, privacyPage } from './privacy-page.js';
-import { SECURITY_HEADERS, adminPage, notFoundPage, renderNote, transcriptPage } from './share-page.js';
+import { SECURITY_HEADERS, adminPage, notFoundPage, plainTitle, renderNote, splitTitle, transcriptPage } from './share-page.js';
 import { TOKEN_RE, findSharedTranscript, recordView } from './share-store.js';
 
 const MAX_FORM_BYTES = 8192;
@@ -189,10 +189,16 @@ async function aiEdit(env, nowSec, t, form) {
   if (!checked.ok) return json(502, { ok: false, error: MESSAGES.aiUnusable });
   const diff = changedLines(notes.text, checked.text);
   if (!diff.changed.size && !diff.removed) return json(200, { ok: false, error: MESSAGES.aiNoChange });
+  // The topic (the first line, when it is one) is shown in the page heading, not in the notes: it is sent apart, and the
+  // changed line numbers are moved to match the notes without it.
+  const split = splitTitle(checked.text);
+  const bodyChanged = new Set([...diff.changed].filter((i) => i >= split.bodyStart).map((i) => i - split.bodyStart));
   return json(200, {
     ok: true,
     text: checked.text,
-    html: renderNote(checked.text, { changed: diff.changed }),
+    title: split.title ? plainTitle(split.title) : '',
+    titleChanged: split.title ? diff.changed.has(split.titleLine) : false,
+    html: renderNote(split.body, { changed: bodyChanged }),
     changed: diff.changed.size,
     removed: diff.removed, // lines removed without being replaced (changedLines pairs replaced lines off)
   });

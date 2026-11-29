@@ -1,14 +1,16 @@
 // HTTP endpoints the GitHub recorder calls. All need `Authorization: Bearer <WORKER_SHARED_SECRET>`.
 //   GET  /api/sessions/<session id>/stop    -> { "stop": true | false }        (polled every 15 s while recording)
 //   GET  /api/ai-budget                     -> { summary_allowed, neurons_today, summary_cap }  (the recorder asks before choosing a model)
-//   GET  /api/sessions/<session id>/config  -> where that session's results go (404 if the voice channel is not allowed with /recording voice-channel; 409 once it has ended)
+//   GET  /api/sessions/<session id>/config  -> where that session's results go (404 for an unknown session; 409 once it has ended)
 //   POST /api/sessions/<session id>/finish  -> { "ok": true }                  (the job ended: { status: "done" | "failed", error? })
 //   POST /api/transcripts                   -> stores a finished transcript    (called once, at the end); the answer
 //                                              includes a one-time private web link: { ok, id, chunks, share_url?, share_expires_at? }
 // Nothing here ever logs transcript text, names or secrets.
 import { bearerMatches } from './secure.js';
-import { SESSION_ID_RE, endSession, getRecordingSetup, getSession, getTranscriptSettings, readStopFlag, resolveRouting, saveTranscript, transcriptIdExists } from './recording-store.js';
+import { SESSION_ID_RE, endSession, getSession, getTranscriptSettings, readStopFlag, resolveRouting, saveTranscript, transcriptIdExists } from './recording-store.js';
 import { validateTranscriptPayload } from './transcript-payload.js';
+import { getMeeting, getUserTimezone } from './store.js';
+import { safeTimeZone } from './time.js';
 import { configuredDays, createShareLink, linkUrl, publicOrigin } from './share-store.js';
 import { embedIfDue } from './semantic.js';
 import { addNeurons, neuronsToday, softCaps } from './meter.js';
@@ -69,8 +71,11 @@ async function aiBudget(env, nowSec) {
 }
 
 /**
- * Where this recording's transcript goes, from its recording setup. Only the session's own voice channel is ever returned,
- * and only to a caller with the shared secret, so the channel mapping never has to appear in GitHub's public logs.
+ * Where this recording's transcript goes, from its recording setup, plus the server's glossary and language. Only the session's own
+ * voice channel is ever returned, and only to a caller with the shared secret, so the channel mapping never has to appear in
+ * GitHub's public logs. Any voice channel may be recorded (there is no allowlist): Discord's permissions decide whether the bot can
+ * join, and the recorder checks that when it tries. The transcript heading is the voice channel's own name, which the recorder
+ * reads from Discord (`name` is null here).
  */
 async function sessionConfig(env, rawId) {
   if (!SESSION_ID_RE.test(rawId)) return respond({ error: 'not found' }, 404);
@@ -78,35 +83,58 @@ async function sessionConfig(env, rawId) {
   if (!session) return respond({ error: 'not found' }, 404);
   // A session that already ended (a GitHub job re-run by hand, or a second copy of the job) must not record and post again.
   if (session.status !== 'starting' && session.status !== 'running') return respond({ error: 'session ended' }, 409);
-  const setup = await getRecordingSetup(env.DB, session.voice_channel_id, session.guild_id);
-  if (!setup) return respond({ error: 'not found' }, 404);
   // What to do with the results: the server's save/post switches, then the session's named recording
   // setup (fixed when it started), falling back to the channel where the recording was started (see resolveRouting).
-  const route = resolveRouting({ settings: await getTranscriptSettings(env.DB, session.guild_id), setup, session });
-  // The backup channel is where a transcript file that could not be posted is rescued to, so the recorder refuses one that is the
-  // transcript channel itself. A named setup's private channel can be that same channel: then there is no separate backup, and the
-  // audio (which would have gone to the backup channel) is sent as the setup's audio, to that same private channel.
-  const backupOut = route.backupChannelId && route.backupChannelId !== route.privateChannelId ? route.backupChannelId : null;
-  const audioOut = route.audioChannelId && route.audioChannelId !== backupOut ? route.audioChannelId : null;
+  const settings = await getTranscriptSettings(env.DB, session.guild_id);
+  const route = resolveRouting({ settings, session });
   return respond({
-    voice_channel_id: setup.voice_channel_id,
-    guild_id: setup.guild_id,
-    name: setup.name,
+    voice_channel_id: session.voice_channel_id,
+    guild_id: session.guild_id,
+    name: null, // the recorder uses the voice channel's name
     transcript_channel_id: route.privateChannelId, // the private channel; null when posting is off (or there is nowhere to post)
     save: route.save,
     post: route.post,
-    // Who gets the summary link in a private message when posting is off: the person who started it (not for scheduled starts).
-    dm_user_id: /^\d{17,20}$/.test(String(session.started_by)) ? String(session.started_by) : null,
-    backup_channel_id: backupOut,
-    glossary: setup.glossary,
-    language: setup.language,
+    // Who gets the transcript file, the summary and its link in a private message when nothing is posted in a channel (the Default
+    // setup, or posting off): the person who started it, or for a scheduled meeting the meeting's creator.
+    dm_user_id: await dmRecipient(env.DB, session),
+    backup_channel_id: null, // the per-voice-channel backup channel was removed with the allowlist (migration 0019)
+    glossary: settings.glossary,
+    language: settings.language,
+    // Every date and time the recorder shows (transcript, its heading, the summary's dates) is in this zone.
+    timezone: await sessionTimezone(env.DB, session),
     // Named recording setups (/recording setup). Each is null when unused: the summary then goes with the transcript, no
-    // "recording ready" link is posted, and the audio goes to the backup channel (if any).
+    // "recording ready" link is posted, and the audio is not kept.
     summary_channel_id: route.summaryChannelId !== route.privateChannelId ? route.summaryChannelId : null,
     link_channel_id: route.linkChannelId,
-    audio_channel_id: audioOut,
+    audio_channel_id: route.audioChannelId,
     setup_name: route.setupName,
   });
+}
+
+/**
+ * The time zone of a recording: a scheduled meeting's own zone; else the /set-timezone of whoever started it; else the server's
+ * (/recording setup name:Default timezone:); else UTC.
+ */
+async function sessionTimezone(db, session) {
+  if (session.meeting_id) {
+    const meeting = await getMeeting(db, session.meeting_id);
+    if (meeting && meeting.guild_id === session.guild_id && meeting.timezone) return safeTimeZone(meeting.timezone);
+  }
+  if (/^\d{17,20}$/.test(String(session.started_by ?? ''))) {
+    const tz = await getUserTimezone(db, String(session.started_by));
+    if (tz) return safeTimeZone(tz);
+  }
+  const server = (await getTranscriptSettings(db, session.guild_id)).timezone;
+  return server ? safeTimeZone(server) : 'UTC';
+}
+
+/** The person who gets a recording's results privately: whoever ran /start-recording, else the scheduled meeting's creator. */
+async function dmRecipient(db, session) {
+  const id = (v) => (/^\d{17,20}$/.test(String(v ?? '')) ? String(v) : null);
+  if (id(session.started_by)) return id(session.started_by);
+  if (!session.meeting_id) return null;
+  const meeting = await getMeeting(db, session.meeting_id);
+  return meeting && meeting.guild_id === session.guild_id ? id(meeting.created_by) : null;
 }
 
 /**
@@ -145,11 +173,14 @@ async function storeTranscript(request, env, url, nowSec, ctx) {
   const t = checked.value;
 
   // The session, when there is one, must be for the same voice channel. Guards against a mix-up between teams.
+  // Its time zone is kept with the transcript, so the web page shows the meeting's date in it too (the Worker decides, not the recorder).
+  t.timezone = 'UTC';
   if (t.session_id) {
     const session = await getSession(env.DB, t.session_id);
     if (session && (session.voice_channel_id !== t.voice_channel_id || session.guild_id !== t.guild_id)) {
       return respond({ error: 'invalid fields', fields: ['session_id'] }, 400);
     }
+    if (session) t.timezone = await sessionTimezone(env.DB, session);
   }
   if (await transcriptIdExists(env.DB, t.id)) return respond({ error: 'id already exists' }, 409);
 

@@ -1,5 +1,6 @@
 // Database access for recording sessions and stored transcripts. Every query uses bound parameters.
 import { chunkTranscript } from './chunk.js';
+import { isDefaultChoice } from './named-setups.js';
 
 export const SESSION_ID_RE = /^[A-Za-z0-9_-]{4,40}$/;
 export const TRANSCRIPT_ID_RE = /^[abcdefghjkmnpqrstuvwxyz23456789]{6}$/; // the recorder's alphabet (no look-alikes)
@@ -100,67 +101,33 @@ export async function endSession(db, id, status, error, nowSec) {
     .run();
 }
 
-// ---------- voice channels allowed to be recorded (/recording voice-channel) ----------
+// There is no voice channel allowlist any more (it was /recording voice-channel): the bot records any voice channel Discord lets it
+// join. Its old table, recording_setups, is left in the database unread (migration 0019 moved its glossary and language here).
 
-export const MAX_SETUPS_PER_GUILD = 25;
+// ---------- post / glossary / language, per server (/recording setup name:Default); saving is always on ----------
 
-/** The setup for a voice channel, or null. Pass guildId to require that it belongs to that server. */
-export async function getRecordingSetup(db, voiceChannelId, guildId = null) {
-  const row = await db.prepare('SELECT * FROM recording_setups WHERE voice_channel_id = ?').bind(voiceChannelId).first();
-  if (!row || (guildId && row.guild_id !== guildId)) return null;
-  return row;
-}
-
-export async function listRecordingSetups(db, guildId) {
-  return (await db.prepare('SELECT * FROM recording_setups WHERE guild_id = ? ORDER BY name COLLATE NOCASE, voice_channel_id').bind(guildId).all()).results;
-}
-
-export async function countRecordingSetups(db, guildId) {
-  return (await db.prepare('SELECT COUNT(*) AS n FROM recording_setups WHERE guild_id = ?').bind(guildId).first())?.n ?? 0;
-}
-
-/**
- * Creates or replaces the setup for a voice channel. A voice channel belongs to one server, so an existing row is only
- * ever replaced by the same server: { ok: false } when another server already holds that channel id.
- * The old transcript_channel_id column is no longer written or read (transcripts follow the recording setup instead).
- */
-export async function saveRecordingSetup(db, s, nowSec) {
-  const existing = await db.prepare('SELECT guild_id, created_by, created_at FROM recording_setups WHERE voice_channel_id = ?').bind(s.voiceChannelId).first();
-  if (existing && existing.guild_id !== s.guildId) return { ok: false };
-  await db
-    .prepare(
-      `INSERT INTO recording_setups (voice_channel_id, guild_id, name, backup_channel_id, glossary, language, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (voice_channel_id) DO UPDATE SET name = excluded.name,
-         backup_channel_id = excluded.backup_channel_id, glossary = excluded.glossary, language = excluded.language, updated_at = excluded.updated_at`,
-    )
-    .bind(s.voiceChannelId, s.guildId, s.name, s.backupChannelId ?? null, s.glossary ?? '', s.language ?? 'en', s.createdBy, existing?.created_at ?? nowSec, nowSec)
-    .run();
-  return { ok: true, updated: Boolean(existing) };
-}
-
-// ---------- save / post, per server (/recording setup name:Default save: post:) ----------
-
-export const DEFAULT_TRANSCRIPT_SETTINGS = { save: true, post: true, custom: false };
+export const DEFAULT_TRANSCRIPT_SETTINGS = { save: true, post: true, glossary: '', language: 'en', timezone: null, custom: false };
 
 /**
  * The server's settings, or the defaults (save on, post on). Where things are posted is the recording setup's business; the old
  * destination_channel_id column was moved into the Default setup's private channel (migration 0017) and is no longer read.
  */
 export async function getTranscriptSettings(db, guildId) {
-  const row = await db.prepare('SELECT save, post FROM transcript_settings WHERE guild_id = ?').bind(guildId).first();
+  const row = await db.prepare('SELECT save, post, glossary, language, timezone FROM transcript_settings WHERE guild_id = ?').bind(guildId).first();
   if (!row) return { ...DEFAULT_TRANSCRIPT_SETTINGS };
-  return { save: row.save === 1, post: row.post === 1, custom: true };
+  // Saving is always on (the save option was removed on 2026-11-25, migration 0020); the column is kept but no longer read.
+  return { save: true, post: row.post === 1, glossary: row.glossary ?? '', language: row.language || 'en', timezone: row.timezone || null, custom: true };
 }
 
+/** Saves the whole-server settings. `s`: { post, glossary, language, timezone } (defaults: '', 'en', none). Saving is always on. */
 export async function saveTranscriptSettings(db, guildId, s, userId, nowSec) {
   await db
     .prepare(
-      `INSERT INTO transcript_settings (guild_id, save, post, destination_channel_id, updated_by, updated_at) VALUES (?, ?, ?, NULL, ?, ?)
+      `INSERT INTO transcript_settings (guild_id, save, post, destination_channel_id, glossary, language, timezone, updated_by, updated_at) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)
        ON CONFLICT (guild_id) DO UPDATE SET save = excluded.save, post = excluded.post, destination_channel_id = NULL,
-         updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+         glossary = excluded.glossary, language = excluded.language, timezone = excluded.timezone, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
     )
-    .bind(guildId, s.save ? 1 : 0, s.post ? 1 : 0, String(userId), nowSec)
+    .bind(guildId, 1, s.post ? 1 : 0, String(s.glossary ?? ''), String(s.language || 'en'), s.timezone || null, String(userId), nowSec)
     .run();
 }
 
@@ -175,19 +142,23 @@ export function resolveTranscriptTarget({ settings, session }) {
 }
 
 /**
- * Every destination of one recording. Pure: the server's save/post, the voice channel's setup (its backup channel) and the session
- * (which carries the recording setup's channels, fixed when it started) decide.
+ * Every destination of one recording. Pure: the server's save/post and the session (which carries the recording setup's
+ * channels, fixed when it started) decide.
  *   private  the transcript file: the recording setup's private channel, else the channel where the recording was started
  *   summary  the summary message and its link: the named setup's summary channel, else the private channel (as before: one channel)
  *   link     the "recording is ready" message: only when the named setup names a link channel that is not the private channel itself
- *   audio    the audio files: the named setup's private channel when its audio is on, else the voice channel's backup channel
- *   backup   the voice channel's backup channel (where a transcript file that could not be posted is rescued to)
+ *   audio    the audio files: the named setup's private channel when its audio is on, else nowhere
+ *   backup   always null now (the per-voice-channel backup channel was removed with the allowlist, migration 0019)
+ * The Default setup (`setup_name` blank or "Default") never posts in a channel (the owner, 2026-11-29): `dmOnly` is true and the
+ * recorder sends the transcript file, the summary and its link privately to the person who started the recording (for a scheduled
+ * meeting: the meeting's creator; see dmRecipient in api.js). Named setups post in their channels.
  * With posting off (/recording setup name:Default post:False) no channel gets the transcript, summary or link: that server-wide choice wins
  * over every named setup. Nothing here ever moves private content to a channel that was not named for it.
  */
-export function resolveRouting({ settings, setup, session }) {
-  const base = resolveTranscriptTarget({ settings, session });
+export function resolveRouting({ settings, session }) {
   const s = session ?? {};
+  const dmOnly = isDefaultChoice(s.setup_name);
+  const base = dmOnly ? { save: settings.save, post: false, channelId: null } : resolveTranscriptTarget({ settings, session });
   const privateId = base.post ? s.private_channel_id || base.channelId : null;
   const summaryId = base.post ? s.summary_channel_id || privateId : null;
   const linkId = base.post && s.link_channel_id && s.link_channel_id !== privateId ? s.link_channel_id : null;
@@ -197,9 +168,10 @@ export function resolveRouting({ settings, setup, session }) {
     privateChannelId: privateId,
     summaryChannelId: summaryId,
     linkChannelId: linkId,
-    audioChannelId: s.audio_channel_id || setup?.backup_channel_id || null,
-    backupChannelId: setup?.backup_channel_id ?? null,
+    audioChannelId: s.audio_channel_id || null,
+    backupChannelId: null,
     setupName: s.setup_name || null,
+    dmOnly,
   };
 }
 
@@ -269,8 +241,8 @@ export async function saveTranscript(db, t, nowSec) {
       .prepare(
         `INSERT INTO transcripts
            (id, session_id, guild_id, voice_channel_id, post_channel_id, transcript_message_id, summary_message_id,
-            started_at, duration_sec, speakers, engine, language, summary_text, actions_text, created_at, glossary_fixes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            started_at, duration_sec, speakers, engine, language, summary_text, actions_text, created_at, glossary_fixes, timezone)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         t.id,
@@ -289,6 +261,7 @@ export async function saveTranscript(db, t, nowSec) {
         t.actions_text,
         nowSec,
         t.glossary_fixes?.length ? JSON.stringify(t.glossary_fixes) : null,
+        t.timezone || 'UTC',
       ),
   ];
   for (let i = 0; i < chunks.length; i += ROWS_PER_INSERT) {

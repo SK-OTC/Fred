@@ -90,9 +90,11 @@ test('the encryption claim is real: AES-256-GCM with a 32-byte key, and the toke
 test('the Calendar API is only used on the bot\'s own events by id (plus creating them): nothing lists or searches the calendar', () => {
   const source = readFileSync(new URL('../src/google-calendar.js', import.meta.url), 'utf8');
   assert.ok(!/calendarList|timeMin|timeMax|freeBusy|privateExtendedProperty|q=|syncToken|singleEvents/.test(source));
-  // every GET names an event id, every POST is the single insert, and the only other calls are PATCH and DELETE
+  // every GET names an event id (or lists the occurrences of one of the bot's own events, to move one of them), every POST is the
+  // single insert, and the only other calls are PATCH and DELETE
   const gets = [...source.matchAll(/request\('GET', ([^,]+),/g)].map((m) => m[1]);
-  assert.ok(gets.length >= 2 && gets.every((g) => g.startsWith('eventUrl(')), gets.join(' | '));
+  assert.ok(gets.length >= 2 && gets.every((g) => g.startsWith('eventUrl(') || g.startsWith('instancesUrl(p.eventId')), gets.join(' | '));
+  assert.match(source, /const instancesUrl = \(id, params\) => `\$\{EVENTS\}\/\$\{encodeURIComponent\(id\)\}\/instances\?/, 'instances of one event id only');
   assert.equal([...source.matchAll(/request\('POST'/g)].length, 1);
 });
 

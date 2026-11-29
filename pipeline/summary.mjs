@@ -5,9 +5,9 @@
 // that are then merged (drafts: 2), which evens out what a single run misses. The models are tried in order by runSummaryChain.
 import { groqRequest, EngineError } from './groq.mjs';
 import { chatLimiter } from './limiter.mjs';
-import { fixWeekdayDates } from './dates.mjs';
+import { dropMeetingDayDueDates, fixWeekdayDates } from './dates.mjs';
 import { FALLBACK_SUFFIX, contextBlock, draftMergeSystem, wordLimit, mapSystem, mergeNotesSystem, reduceSystem, singleSystem } from './prompts.mjs';
-import { verifySummary } from './verify.mjs';
+import { parseTranscriptLines, verifySummary } from './verify.mjs';
 import { estimateTokens as estimate } from '../src/neurons.js';
 
 // Conservative: real text averages about 4 characters per token, we assume 3.5 so we never go over.
@@ -174,6 +174,79 @@ export function stripExampleNotes(text) {
     .trim();
 }
 
+/**
+ * Removes every timestamp ([hh:mm:ss], [mm:ss], ranges) from the finished notes: the team reads them without timestamps.
+ * The model still writes one on each next step, because the date guard and the transcript check (verify.mjs) need it to
+ * find the line where the step was agreed, so this runs after those.
+ */
+export function stripTimestamps(text) {
+  return String(text)
+    .replace(/[ \t]*\(?\[\d{1,2}:\d\d(?::\d\d)?(?:\s*[-–]\s*\d{1,2}:\d\d(?::\d\d)?)?\]\)?/g, '')
+    .replace(/[ \t]+$/gm, '');
+}
+
+/**
+ * Removes next steps that only say someone will join or attend a meeting ("Nadia: join the follow-up meeting on Sunday"):
+ * turning up is not a task, and the model keeps writing these despite the prompt. Booking, scheduling or arranging a
+ * meeting stays. An emptied list becomes "None recorded". Returns { text, dropped }.
+ */
+export function dropAttendanceSteps(text) {
+  const s = String(text);
+  const at = s.search(/\*\*(?:Next steps|Action items)\*\*/i);
+  if (at < 0) return { text: s, dropped: 0 };
+  const ATTEND = /^(\s*[-*]\s+)[^:\n]{1,80}:\s+(?:join|attend|be (?:at|in|present (?:at|in))|participate in|take part in)\b[^\n]*?\b(?:meeting|call|stand-?ups?|session|sync|check-?in)\b/i;
+  const lines = s.slice(at).split('\n');
+  const kept = lines.filter((l) => !ATTEND.test(l));
+  const dropped = lines.length - kept.length;
+  if (dropped && !kept.slice(1).some((l) => /^\s*[-*]\s+/.test(l))) kept.splice(1, 0, '- None recorded');
+  return { text: s.slice(0, at) + kept.join('\n'), dropped };
+}
+
+// Words that say nothing about WHICH task a next step is: dates, filler, and the owner-side verbs of a follow-up.
+const STEP_FILLER = new Set(
+  'a an the to with on by of for and or up at as is be in it its this that their his her them him tomorrow today tonight monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october november december again also as well'.split(' '),
+);
+const stepWords = (task) => new Set((task.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((w) => !STEP_FILLER.has(w) && !/^\d+(st|nd|rd|th)?$/.test(w)));
+
+/**
+ * Joins next steps that are the same task taken on by several people: lines with the same timestamp whose task words
+ * (dates and filler left out) are the same or one set contains the other, such as "Sam: follow up with Raj [00:08:52]"
+ * and "Priya: follow up with Raj on 28 November [00:08:52]" -> "Sam, Priya: follow up with Raj on 28 November
+ * [00:08:52]". The longer wording is kept. Returns { text, merged }. Only the "Next steps" list is touched.
+ */
+export function mergeDuplicateSteps(text) {
+  const s = String(text);
+  const at = s.search(/\*\*(?:Next steps|Action items)\*\*/i);
+  if (at < 0) return { text: s, merged: 0 };
+  const STEP = /^(\s*[-*]\s+)([^:\n]{1,80}?):\s+(.*?)\s*(\[\d\d:\d\d:\d\d\])\s*$/;
+  const out = [];
+  let merged = 0;
+  for (const line of s.slice(at).split('\n')) {
+    const m = STEP.exec(line);
+    if (!m) {
+      out.push(line);
+      continue;
+    }
+    const [, lead, owner, task, ts] = m;
+    const words = stepWords(task);
+    const twin = out.find((o) => {
+      if (typeof o !== 'object' || o.ts !== ts || !words.size || !o.words.size) return false;
+      const [small, big] = words.size <= o.words.size ? [words, o.words] : [o.words, words];
+      return [...small].every((w) => big.has(w));
+    });
+    if (!twin) {
+      out.push({ lead, owners: [owner.trim()], task, ts, words });
+      continue;
+    }
+    merged++;
+    if (!twin.owners.includes(owner.trim())) twin.owners.push(owner.trim());
+    twin.owners = twin.owners.length > 1 ? twin.owners.filter((o) => o.toLowerCase() !== 'unassigned') : twin.owners;
+    if (task.length > twin.task.length) [twin.task, twin.words] = [task, words];
+  }
+  const steps = out.map((o) => (typeof o === 'object' ? `${o.lead}${o.owners.join(', ')}: ${o.task} ${o.ts}` : o));
+  return { text: s.slice(0, at) + steps.join('\n'), merged };
+}
+
 const sumUsage = (providers) =>
   providers.reduce(
     (t, p) => ({
@@ -207,11 +280,17 @@ export async function runSummaryChain({ transcriptBody, glossary = '', meeting =
       log(`summary: ${p.name} failed (${r.reason})`);
       continue;
     }
-    const dated = fixWeekdayDates(stripExampleNotes(r.text), meeting?.startedAt);
+    const dated = fixWeekdayDates(stripExampleNotes(r.text), meeting?.startedAt, meeting?.timezone);
     if (dated.fixed) log(`summary: corrected ${dated.fixed} date(s) whose weekday and day did not match`);
-    const checked = verifySummary({ summaryText: dated.text, transcriptBody });
+    const sameDay = dropMeetingDayDueDates(dated.text, meeting?.startedAt, meeting?.timezone, parseTranscriptLines(transcriptBody));
+    if (sameDay.dropped) log(`summary: removed ${sameDay.dropped} due date(s) on the meeting's own day that nobody said`);
+    const attending = dropAttendanceSteps(sameDay.text);
+    if (attending.dropped) log(`summary: removed ${attending.dropped} next step(s) that were only joining a meeting`);
+    const joined = mergeDuplicateSteps(attending.text);
+    if (joined.merged) log(`summary: joined ${joined.merged} next step(s) that repeated a task for another owner`);
+    const checked = verifySummary({ summaryText: joined.text, transcriptBody });
     if (checked.flagged) log(`summary: ${checked.flagged} of ${checked.checked} next steps could not be matched to the transcript (marked unverified)`);
-    const text = `${checked.text.trimEnd()}\n\nSummary written by ${p.label}.`;
+    const text = `${stripTimestamps(checked.text).trimEnd()}\n\nSummary written by ${p.label}.`;
     return {
       ok: true,
       text,

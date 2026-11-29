@@ -28,9 +28,11 @@ const scheduleOptions = {
   team: opt(T.STRING, 'team', 'Guest team to invite to the Google Calendar event, or "none"', { autocomplete: true }),
   calendar: opt(T.BOOLEAN, 'calendar', 'Add this meeting to your Google Calendar (default: yes, if connected)'),
   meet: opt(T.BOOLEAN, 'meet', 'Create a Google Meet link for the calendar event (default: yes)'),
-  repeat: opt(T.STRING, 'repeat', 'Repeat weekly at the same local time?', {
+  repeat: opt(T.STRING, 'repeat', 'Repeat at the same local time?', {
     choices: [
       { name: 'No (one-off)', value: 'none' },
+      { name: 'Daily', value: 'daily' },
+      { name: 'Weekdays (Mon-Fri)', value: 'weekdays' },
       { name: 'Weekly', value: 'weekly' },
     ],
   }),
@@ -91,6 +93,12 @@ export const COMMANDS = [
       opt(T.STRING, 'new_name', 'Rename it', { max_length: 80 }),
       opt(T.STRING, 'date', 'New date: YYYY-MM-DD, "today", or "tomorrow"'),
       opt(T.STRING, 'time', 'New time, e.g. 15:00 or 3pm'),
+      opt(T.STRING, 'apply_to', 'Repeating meeting: move only the next one, or all of them (default: all)', {
+        choices: [
+          { name: 'This and all later meetings', value: 'all' },
+          { name: 'Only the next meeting', value: 'next' },
+        ],
+      }),
       scheduleOptions.channel,
       scheduleOptions.location,
       scheduleOptions.reminder,
@@ -108,7 +116,15 @@ export const COMMANDS = [
     name: 'cancel-meeting',
     description: 'Cancel a meeting and its reminders',
     contexts: [0],
-    options: [opt(T.STRING, 'name', 'Which meeting', { required: true, autocomplete: true })],
+    options: [
+      opt(T.STRING, 'name', 'Which meeting', { required: true, autocomplete: true }),
+      opt(T.STRING, 'apply_to', 'Repeating meeting: cancel only the next one, or the whole series (default: whole series)', {
+        choices: [
+          { name: 'The whole series', value: 'all' },
+          { name: 'Only the next meeting', value: 'next' },
+        ],
+      }),
+    ],
   },
   {
     name: 'upcoming-meetings',
@@ -181,50 +197,33 @@ export const COMMANDS = [
     // handlers check the permission again, so hiding the command is a convenience, not the protection. Discord applies this to the
     // whole command, which is why /start-recording and /stop-recording (for everyone) are not subcommands of it.
     name: 'recording',
-    description: 'Recording setups and which voice channels may be recorded (admins only)',
+    description: 'Recording setups: where transcripts and summaries go, and the server\'s glossary (admins only)',
     contexts: [0],
     default_member_permissions: MANAGE_SERVER,
     options: [
       opt(T.SUB_COMMAND, 'setup', 'Create or change a recording setup: where transcripts and summaries go (just the name = show it)', {
         options: [
           opt(T.STRING, 'name', 'Setup name. "Default" is used by /start-recording and by meetings that pick none', { required: true, max_length: 50, autocomplete: true }),
-          opt(T.CHANNEL, 'private_channel', 'Private text channel for the transcript file (and the audio, if on)', { channel_types: TEXT_ONLY }),
-          opt(T.CHANNEL, 'summary_channel', 'Text channel for the summary and its link (default: with the transcript)', { channel_types: TEXT_ONLY }),
-          opt(T.CHANNEL, 'link_channel', 'Text channel for a "recording ready" link to the transcript (default: none)', { channel_types: TEXT_ONLY }),
-          opt(T.BOOLEAN, 'audio', 'Also post the audio files in the private channel (default: off)'),
-          opt(T.STRING, 'clear', 'Make a channel blank again (blank = taken from the Default setup)', {
+          opt(T.CHANNEL, 'private_channel', 'Named setups only: private text channel for the transcript file', { channel_types: TEXT_ONLY }),
+          opt(T.CHANNEL, 'summary_channel', 'Named setups only: channel for the summary and its link (default: with the transcript)', { channel_types: TEXT_ONLY }),
+          opt(T.STRING, 'clear', 'Blank a channel (transcript: where recording starts; summary: with transcript), or clear glossary', {
             choices: [
               { name: 'private_channel', value: 'private_channel' },
               { name: 'summary_channel', value: 'summary_channel' },
-              { name: 'link_channel', value: 'link_channel' },
               { name: 'all channels', value: 'all' },
+              { name: 'glossary (Default only)', value: 'glossary' },
+              { name: 'timezone (Default only)', value: 'timezone' },
             ],
           }),
-          opt(T.BOOLEAN, 'save', 'Default only, whole server: keep transcripts and summaries, with a private web page (default: on)'),
-          opt(T.BOOLEAN, 'post', 'Default only, whole server: post transcripts and summaries in channels (default: on)'),
+          opt(T.BOOLEAN, 'post', 'Default only, whole server: let named setups post in channels (default: on)'),
+          opt(T.STRING, 'glossary', 'Default only, whole server: correct spellings, comma-separated (LiteCut=Lite Cut adds a mishearing)', { max_length: 500 }),
+          opt(T.STRING, 'language', 'Default only, whole server: spoken language, a 2-letter code such as en, es, fr (default: en)', { max_length: 3 }),
+          opt(T.STRING, 'timezone', "Default only, whole server: recordings' time zone when the meeting or starter has none", { max_length: 64, autocomplete: true }),
         ],
       }),
-      opt(T.SUB_COMMAND, 'voice-channel', 'Allow a voice channel to be recorded, or change it (just the channel = show it)', {
-        options: [
-          opt(T.CHANNEL, 'voice_channel', 'The voice channel', { required: true, channel_types: VOICE_ONLY }),
-          opt(T.STRING, 'name', 'Team or meeting name shown in the transcript heading (default: the voice channel name)', { max_length: 50 }),
-          opt(T.CHANNEL, 'backup_channel', 'Optional private text channel for the audio backup', { channel_types: TEXT_ONLY }),
-          opt(T.STRING, 'language', 'Spoken language, a 2-letter code such as en, es, fr (default: en)', { max_length: 3 }),
-          opt(T.STRING, 'glossary', 'Correct spellings, comma-separated. Add mishearings with =, e.g. LiteCut=Lite Cut|Lite cut', { max_length: 500 }),
-          opt(T.STRING, 'clear', 'Remove a setting', {
-            choices: [
-              { name: 'backup_channel', value: 'backup_channel' },
-              { name: 'glossary', value: 'glossary' },
-            ],
-          }),
-        ],
-      }),
-      opt(T.SUB_COMMAND, 'list', 'Show every recording setup and every voice channel that may be recorded'),
-      opt(T.SUB_COMMAND, 'delete', 'Delete a recording setup (name), or stop a voice channel being recordable (voice_channel)', {
-        options: [
-          opt(T.STRING, 'name', 'Recording setup to delete (meetings that use it fall back to Default)', { max_length: 50, autocomplete: true }),
-          opt(T.CHANNEL, 'voice_channel', 'Voice channel that may no longer be recorded', { channel_types: VOICE_ONLY }),
-        ],
+      opt(T.SUB_COMMAND, 'list', 'Show every recording setup and the whole-server settings'),
+      opt(T.SUB_COMMAND, 'delete', 'Delete a recording setup (meetings that use it fall back to Default)', {
+        options: [opt(T.STRING, 'name', 'Recording setup to delete', { required: true, max_length: 50, autocomplete: true })],
       }),
     ],
   },
@@ -238,7 +237,7 @@ export const COMMANDS = [
   },
   {
     name: 'stop-recording',
-    description: 'End the recording now: the bot leaves, then posts the transcript and summary',
+    description: 'End the recording now: the bot leaves, then sends the transcript and summary',
     contexts: [0],
     options: [
       opt(T.CHANNEL, 'channel', 'Which voice channel (only needed if more than one is being recorded)', { channel_types: VOICE_ONLY }),
