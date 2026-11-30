@@ -611,11 +611,12 @@ test('a Manage Server admin cannot send changes to Google as the OWNER: refused,
   const admin = { user: 'u9', perms: String(0x8) };
 
   // Anything guests would see is refused, because it would be sent from u1's Google account.
-  for (const change of [{ location: 'https://evil.example/login' }, { new_name: 'Pay your invoice' }, { time: '4pm' }, { duration: '2h' }, { team: 'none' }]) {
+  for (const change of [{ location: 'https://evil.example/login' }, { new_name: 'Pay your invoice' }, { time: '4pm', new_name: 'Pay your invoice' }, { duration: '2h' }, { team: 'none' }]) {
     const r = await t.run(meeting('update', { name: 'Team Sync', ...change }, admin));
     assert.equal(isEphemeral(r), true);
     assert.match(r.data.content, /on <@u1>'s Google Calendar/, JSON.stringify(change));
     assert.match(r.data.content, /only they can make those changes/);
+    assert.match(r.data.content, /You can still move its date or time/);
     assert.deepEqual(r.data.allowed_mentions, { parse: [] }, 'naming the owner never pings them');
   }
   const after = row(t);
@@ -630,10 +631,19 @@ test('a Manage Server admin cannot send changes to Google as the OWNER: refused,
   await t.sync();
   assert.equal(t.bridge.calls.length, 1);
 
+  // A move carries no text of the mover's, so anyone may make it, even someone who neither owns nor created the meeting.
+  // It still goes to Google through the OWNER's calendar.
+  const moved = await t.run(meeting('update', { name: 'Team Sync', time: '4pm' }, { user: 'u7' }));
+  assert.match(moved.data.content, /Meeting updated/);
+  assert.match(moved.data.content, /the Google event will be updated shortly/);
+  assert.equal(row(t).start_at, before.start_at + 3600);
+  await t.sync();
+  assert.deepEqual(t.bridge.calls.map((c) => [c.action, c.url]), [['create', SCRIPT_A], ['update', SCRIPT_A]]);
+
   // The owner can still change it, through their own calendar.
   await t.run(meeting('update', { name: 'Team Sync', location: 'Room 2' }, { user: 'u1' }));
   await t.sync();
-  assert.deepEqual(t.bridge.calls.map((c) => [c.action, c.url]), [['create', SCRIPT_A], ['update', SCRIPT_A]]);
+  assert.deepEqual(t.bridge.calls.map((c) => [c.action, c.url]), [['create', SCRIPT_A], ['update', SCRIPT_A], ['update', SCRIPT_A]]);
 
   // And an admin can still cancel it (the cancellation carries no text of theirs).
   await t.run(meeting('cancel', { name: 'Team Sync' }, admin));

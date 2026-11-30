@@ -1,5 +1,10 @@
 // Database access (Cloudflare D1 / SQLite). Every function takes the D1 binding as `db`.
 
+import { parseChannelLink } from './voice-link.js';
+
+/** How long before a meeting with a Discord voice channel location the recorder is started (its 'record' job). */
+export const RECORD_LEAD_SEC = 120;
+
 export const normalizeName = (s) => String(s).trim().replace(/\s+/g, ' ');
 export const nameKey = (s) => normalizeName(s).toLowerCase();
 
@@ -289,6 +294,10 @@ export async function replaceJobs(db, meeting, nowSec) {
     stmts.push(insert('reminder', reminderAt));
     reminderScheduled = true;
   }
+  // The recorder takes about a minute to join, so it is started early and is in the call when the meeting begins. Only for a
+  // Discord voice channel link (src/auto-record.js decides the rest). Already past (a meeting made or moved at the last minute)?
+  // It still runs at the next cron tick, before the start job.
+  if (parseChannelLink(meeting.location)) stmts.push(insert('record', meeting.start_at - RECORD_LEAD_SEC));
   stmts.push(insert('start', meeting.start_at));
   await db.batch(stmts);
   return { reminderScheduled };

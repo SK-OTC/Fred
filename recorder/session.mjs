@@ -189,8 +189,8 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
     if (lost) notes.push('the transcript could not be posted, saved or sent anywhere');
 
     // 4. Deliver the summary: in the channel (post on) or in a private message to whoever started the recording (post off).
-    // With a link: ONE message with the summary (shortened only if it does not fit Discord's limit) and the link, which is always
-    // complete. Without a link (saving off, or the save failed): the whole summary, over as many messages as it needs.
+    // With a link: ONE short message with the meeting's title, its date and the link (the summary itself is read on the page).
+    // Without a link (saving off, or the save failed): the whole summary, over as many messages as it needs.
     // Once posting the file has failed, a channel that also refuses text hands over to the private message (if there is someone).
     let channelWorks = true;
     const send = post
@@ -248,8 +248,16 @@ export async function finishSession({ speakers, offsetSec, startedAt, cfg, engin
         }
         const linked = stored.ok && stored.shareUrl;
         if (linked) {
-          const summaryText = summary.ok ? summary.text : body.trim() ? `Summary unavailable (${summary.reason}).` : 'Nothing could be transcribed.';
-          await sendSummary(composeSummaryMessage({ summary: summaryText, url: stored.shareUrl, expiresAt: stored.shareExpiresAt }));
+          // Only the title, the date and the link: the summary itself is read on the page.
+          const note = summary.ok ? null : body.trim() ? `Summary unavailable (${summary.reason}).` : 'Nothing could be transcribed.';
+          await sendSummary(composeSummaryMessage({
+            summary: summary.ok ? summary.text : '',
+            meetingName: cfg.team.name && cfg.team.name !== 'Team' ? cfg.team.name : '',
+            startedAt,
+            url: stored.shareUrl,
+            expiresAt: stored.shareExpiresAt,
+            note,
+          }));
         } else {
           if (summary.ok) for (const p of splitMessage(summary.text, 1900)) await sendSummary(p);
           else if (body.trim()) await sendSummary(`Summary unavailable (${summary.reason}). The transcript is complete.`);

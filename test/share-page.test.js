@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { renderNote, transcriptPage, notFoundPage, adminPage, esc, SECURITY_HEADERS } from '../src/share-page.js';
+import { renderNote, transcriptPage, notFoundPage, adminPage, esc, SECURITY_HEADERS, BRAND, ICON_LINK } from '../src/share-page.js';
 import { privacyPage } from '../src/privacy-page.js';
 import { CHAT_SCRIPT, CHAT_SCRIPT_HASH } from '../src/chat-script.js';
 import { EDITOR_SCRIPT_HASH } from '../src/editor-script.js';
@@ -37,7 +37,7 @@ test('renderNote: a line with two bold spans is text, not a heading; bold and un
 test('renderNote: everything from outside is escaped, in headings, bullets, paragraphs and the byline', () => {
   const evil = '<script>alert(1)</script><img src=x onerror=alert(2)>';
   const html = renderNote([`**${evil}**`, `- ${evil}`, `  - **${evil}** [00:00:01]`, evil, `Summary written by ${evil}`].join('\n'));
-  assert.ok(!html.includes('<script') && !html.includes('<img'));
+  assert.ok(!html.includes('<script') && !html.replace(BRAND, '').includes('<img'));
   assert.equal((html.match(/&lt;script&gt;/g) ?? []).length, 5);
   const tags = new Set([...html.matchAll(/<\/?([a-z0-9]+)/gi)].map((m) => m[1]));
   for (const tag of tags) assert.ok(['h2', 'span', 'ul', 'li', 'p', 'strong'].includes(tag), `unexpected <${tag}>`);
@@ -64,14 +64,27 @@ test('page: action items are added from actions_text only when the summary has n
   assert.ok(!next.includes('Action items</h2>'));
 });
 
+test('Fred is the logo and the tab icon: a small inline JPEG, the only image, and the CSP allows images from data: only', () => {
+  assert.match(BRAND, /^<a class="brand" href="\/"><img class="logo" src="data:image\/jpeg;base64,[A-Za-z0-9+/=]+" alt="" width="28" height="28">Fred<\/a>$/);
+  assert.match(ICON_LINK, /^<link rel="icon" href="data:image\/jpeg;base64,[A-Za-z0-9+/=]+">$/);
+  const bytes = Buffer.from(/base64,([^"]+)/.exec(BRAND)[1], 'base64');
+  assert.deepEqual([...bytes.subarray(0, 3)], [0xff, 0xd8, 0xff], 'a real JPEG');
+  assert.ok(bytes.length < 8000, `small: ${bytes.length} bytes`);
+  const csp = SECURITY_HEADERS['Content-Security-Policy'];
+  assert.match(csp, /default-src 'none'; img-src data:;/);
+  const html = transcriptPage({ ...base, summary_text: '**Summary**\n- x' }, { enabled: true, maxChars: 500 });
+  assert.equal((html.match(/<img/g) ?? []).length, 1);
+  assert.ok(html.indexOf(ICON_LINK) < html.indexOf('</head>'));
+});
+
 test('page: it is dark, has the top bar without any sign-in, and uses no outside name, logo or font', () => {
   const html = transcriptPage({ ...base, summary_text: '**Summary**\n- x' }, { enabled: true, maxChars: 500 });
   assert.match(html, /<meta name="color-scheme" content="dark">/);
   assert.match(html, /color-scheme:dark/);
-  assert.match(html, /<header class="top"><a class="brand" href="\/">VC Bot<\/a><\/header>/);
-  assert.ok(!/sign.?in|log.?in|granola/i.test(html), 'no sign-in and no other product name');
-  assert.ok(!/<img|url\(|@import|@font-face|https?:\/\//i.test(html), 'no images, no outside files, no addresses');
-  assert.ok(!/<a[\s>]|<iframe|<link/i.test(html.replace('<a class="brand" href="/">VC Bot</a>', '')));
+  assert.ok(html.includes(`<header class="top">${BRAND}</header>`));
+  assert.ok(!/sign.?in|log.?in|granola/i.test(html.replace(BRAND, '').replace(ICON_LINK, '')), 'no sign-in and no other product name');
+  assert.ok(!/<img|url\(|@import|@font-face|https?:\/\//i.test(html.replace(BRAND, '').replace(ICON_LINK, '')), 'no images but the logo, no outside files, no addresses');
+  assert.ok(!/<a[\s>]|<iframe|<link/i.test(html.replace(BRAND, '').replace(ICON_LINK, '')));
   assert.ok(!/<script[^>]*\ssrc=/i.test(html), 'no script is loaded from anywhere');
 });
 
@@ -165,7 +178,7 @@ test('page: a narrow screen stacks the panel under the note, and the colours pas
 
 test('not found page: same dark shell, one plain message, nothing about why', () => {
   const html = notFoundPage();
-  assert.match(html, /<header class="top"><a class="brand" href="\/">VC Bot<\/a><\/header>/);
+  assert.ok(html.includes(`<header class="top">${BRAND}</header>`));
   assert.match(html, /This link is not available/);
   assert.ok(!/<form|<textarea|<aside/.test(html));
   assert.equal(esc('<&>"\''), '&lt;&amp;&gt;&quot;&#39;');
@@ -182,7 +195,7 @@ test('page: the top bar stays pinned while scrolling (sticky, above the content,
   assert.ok(/\.chat\{([^}]*)\}/.exec(css)[1].includes(`position:sticky;top:${barHeight}px;height:calc(100vh - ${barHeight}px)`));
 });
 
-test('the VC Bot name in the top bar is a link to the home page (/) on every page, and is the only link there', async () => {
+test('Fred (the logo and name in the top bar) is a link to the home page (/) on every page, and is the only link there', async () => {
   const pages = {
     'meeting summary': transcriptPage({ ...base, summary_text: '**Summary**\n- x' }, { enabled: true, maxChars: 500 }),
     'not found': notFoundPage(),
@@ -190,10 +203,10 @@ test('the VC Bot name in the top bar is a link to the home page (/) on every pag
     'privacy': privacyPage({}),
   };
   for (const [name, html] of Object.entries(pages)) {
-    assert.ok(html.includes('<header class="top"><a class="brand" href="/">VC Bot</a></header>'), name);
+    assert.ok(html.includes(`<header class="top">${BRAND}</header>`), name);
     const header = /<header class="top">(.*?)<\/header>/.exec(html)[1];
     assert.equal((header.match(/<a[\s>]/g) ?? []).length, 1, name);
-    assert.ok(!/<a[\s>]/i.test(html.replace('<a class="brand" href="/">VC Bot</a>', '').replace(/<a href="https:[^>]*>[^<]*<\/a>/g, '')), `${name}: no other link was added`);
+    assert.ok(!/<a[\s>]/i.test(html.replace(BRAND, '').replace(ICON_LINK, '').replace(/<a href="https:[^>]*>[^<]*<\/a>/g, '')), `${name}: no other link was added`);
   }
   assert.match(pages['meeting summary'], /\.brand\{[^}]*text-decoration:none/);
 });

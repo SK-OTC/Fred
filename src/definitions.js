@@ -52,7 +52,7 @@ const pingOptions = PING_OPTION_NAMES.map((name, i) =>
 );
 
 // Every command is top-level, so each shows up on its own in Discord's slash menu.
-// Only /recording (setup, voice-channel, list, delete) has subcommands.
+// Only /recording (setup, list, delete) has subcommands.
 const emailsText = 'One or many email addresses, separated by commas, semicolons or spaces';
 const guestEmails = opt(T.STRING, 'emails', emailsText, { required: true, max_length: 6000 });
 const teamRequired = opt(T.STRING, 'team', 'Team name', { required: true, max_length: 50, autocomplete: true });
@@ -249,5 +249,10 @@ export const COMMANDS = [
     description: 'Set your timezone for meeting times you type',
     contexts: [0],
     options: [opt(T.STRING, 'timezone', 'e.g. America/Chicago, Europe/London, Asia/Karachi', { required: true, autocomplete: true })],
+  },
+  {
+    name: 'help',
+    description: 'Show what each command does',
+    contexts: [0],
   },
 ];

@@ -26,7 +26,8 @@ function makeAudio(dir) {
 }
 
 const engine = { name: 'fake', label: 'Fake engine', async transcribe() { return [{ start: 0.5, end: 2.5, text: 'we agreed the budget today' }]; } };
-const chatReturning = (text) => ({ usage: { requests: 0, promptTokens: 0, completionTokens: 0, neurons: 0 }, async complete() { this.usage.requests++; return text; } });
+// text null = the model fails (every try), so there is no summary
+const chatReturning = (text) => ({ usage: { requests: 0, promptTokens: 0, completionTokens: 0, neurons: 0 }, async complete() { this.usage.requests++; if (text === null) throw new Error('model down'); return text; } });
 const SHORT = '**Summary**\n- We agreed the budget [00:00:01]\n\n**Decisions**\n- None recorded\n\n**Action items**\n- Unassigned: send it [00:00:01]\n\n**Open questions**\n- None';
 const LONG = `**Summary**\n${Array.from({ length: 70 }, (_, i) => `- agreed point ${i} about the budget and the launch plan for the shoes [00:00:01]`).join('\n')}\n\n**Decisions**\n- None recorded\n\n**Action items**\n- Unassigned: send it [00:00:01]\n\n**Open questions**\n- None`;
 
@@ -88,8 +89,10 @@ async function run({ team = {}, summary = SHORT, upload = 'ok', dmFails = false,
 const types = (events) => events.map((e) => e.type);
 const texts = (events, type) => events.filter((e) => e.type === type).map((e) => e.text);
 
-test('default (save + post): transcript file, then save, THEN one message with the summary and the link, as a reply to the transcript', opt, async () => {
-  const { result, events, payload } = await run();
+const TITLED = `Budget and launch plan\n\n${SHORT}`;
+
+test('default (save + post): transcript file, then save, THEN one message with the title, date and link, as a reply to the transcript', opt, async () => {
+  const { result, events, payload } = await run({ summary: TITLED });
   assert.equal(result.ok, true);
   assert.deepEqual(types(events), ['postTranscript', 'upload', 'postText'], 'the link exists only after the save, so the summary message comes after it');
   assert.equal(events[0].file.startsWith('transcript-'), true);
@@ -97,25 +100,24 @@ test('default (save + post): transcript file, then save, THEN one message with t
   assert.equal(payload.transcript_message_id, '444444444444444444');
   assert.equal(payload.summary_message_id, null);
   const [msg] = texts(events, 'postText');
-  assert.ok(msg.includes('We agreed the budget'));
-  assert.ok(msg.includes(`<${URL_}>`));
+  assert.ok(msg.startsWith(`**Budget and launch plan**\n📅 <t:${Date.UTC(2026, 10, 19, 10, 0, 0) / 1000}:f>\n🔗 [Full summary and Q&A](<${URL_}>)`));
+  assert.ok(!msg.includes('We agreed the budget'), 'the summary itself is read on the page, not in Discord');
+  assert.ok(payload.summary_text.includes('We agreed the budget'), 'it is saved for the page');
   assert.ok(msg.includes(`<t:${EXPIRES}:D>`));
-  assert.ok(msg.length <= 2000);
   assert.equal(events[2].replyTo, '444444444444444444');
   assert.ok(!msg.includes('/unshare-transcript'), 'that command is gone');
 });
 
-test('a long summary: the Discord message is cut to fit with the link intact, while the saved summary is whole', opt, async () => {
+test('a long summary: still one short message, while the saved summary is whole; no title line falls back to the channel name', opt, async () => {
   const { events, payload } = await run({ summary: LONG });
   const msgs = texts(events, 'postText');
   assert.equal(msgs.length, 1, 'one message, not several');
-  assert.ok(msgs[0].length <= 2000, `message is ${msgs[0].length}`);
-  assert.ok(msgs[0].includes('\n…\n\n🔗'), 'the cut is marked and the link follows');
+  assert.ok(msgs[0].startsWith('**Design meeting**\n📅 '), 'LONG starts with a heading, not a title line');
+  assert.ok(msgs[0].length < 400, `message is ${msgs[0].length}`);
   assert.ok(msgs[0].endsWith(`<t:${EXPIRES}:D>.`));
-  assert.ok(msgs[0].includes(`<${URL_}>`));
+  assert.ok(!msgs[0].includes('agreed point'));
   assert.ok(payload.summary_text.length > 4000, 'the stored summary is the full one');
-  assert.ok(payload.summary_text.includes('agreed point 69'), 'including the end that Discord does not show');
-  assert.ok(!msgs[0].includes('agreed point 69'));
+  assert.ok(payload.summary_text.includes('agreed point 69'));
 });
 
 test('save off + post on: the summary is posted in full (no link exists), nothing is uploaded', opt, async () => {
@@ -141,7 +143,8 @@ test('post off + save on (the Default setup): nothing goes to a channel; the sta
   assert.equal(payload.transcript_message_id, null);
   const dm = events[2].text;
   assert.ok(dm.includes(`<${URL_}>`));
-  assert.ok(dm.length <= 2000);
+  assert.ok(dm.startsWith('**Design meeting**\n📅 '));
+  assert.ok(!dm.includes('We agreed the budget'), 'the private message is short too');
   assert.equal(events[2].file, undefined, 'the file is not sent twice');
 });
 
@@ -156,6 +159,16 @@ test('post off + save on with nobody to message (a scheduled start): it is still
   assert.deepEqual(types(events), ['upload']);
   assert.ok(result.notes.some((n) => /nobody to send the results to privately/.test(n)));
   assert.equal(result.stored, true);
+});
+
+test('the summary failing: the message still has the title, date and link, and says why there is no summary', opt, async () => {
+  const { events } = await run({ summary: null });
+  const [msg] = texts(events, 'postText');
+  const lines = msg.split('\n');
+  assert.equal(lines[0], '**Design meeting**');
+  assert.match(lines[1], /^📅 <t:\d+:f>$/);
+  assert.match(lines[2], /^Summary unavailable \(.+\)\.$/);
+  assert.ok(lines[3].startsWith('🔗 [Full summary and Q&A]'));
 });
 
 test('the save failing: the summary is still delivered in full, with a plain note that it was not saved', opt, async () => {

@@ -214,7 +214,7 @@ test('/new-meeting with a Discord voice channel location and a named setup: save
   await addSetup(t.db, 'Sales', { privateId: PRIV, summaryId: SUMMARY, linkId: LINKS });
   const r = await t.run(slash('new-meeting', { name: 'Pipeline review', date: TOMORROW, time: '15:00', timezone: 'UTC', location: link(), recording_setup: 'sales' }));
   assert.match(r.data.content, /Meeting scheduled/);
-  assert.match(r.data.content, new RegExp(`Recording: starts automatically in <#${VC}> at the meeting time, with the \\*\\*Sales\\*\\* recording setup \\(transcript → <#${PRIV}>, summary → <#${SUMMARY}>\\)`));
+  assert.match(r.data.content, new RegExp(`Recording: starts automatically in <#${VC}> two minutes before the meeting time, with the \\*\\*Sales\\*\\* recording setup \\(transcript → <#${PRIV}>, summary → <#${SUMMARY}>\\)`));
   assert.equal(meetings(t.db)[0].recording_setup, 'Sales', 'kept with its real spelling');
 });
 
@@ -249,7 +249,7 @@ test('/new-meeting: recording_setup with a Google Meet or any other location is 
 test('/new-meeting: any voice channel in this server will be recorded (no allowlist); a link to another server says it will NOT be recorded', async () => {
   const t = setup();
   const r = await t.run(slash('new-meeting', { name: 'A', date: TOMORROW, time: '15:00', timezone: 'UTC', location: link(VC_NO_SETUP) }));
-  assert.match(r.data.content, new RegExp(`Recording: starts automatically in <#${VC_NO_SETUP}> at the meeting time`));
+  assert.match(r.data.content, new RegExp(`Recording: starts automatically in <#${VC_NO_SETUP}> two minutes before the meeting time`));
   assert.doesNotMatch(r.data.content, /not set up for recording|voice-channel/);
   const other = await t.run(slash('new-meeting', { name: 'B', date: TOMORROW, time: '15:00', timezone: 'UTC', location: link('666666666666666666', OTHER_GUILD) }));
   assert.match(other.data.content, /another server, so this meeting will not be recorded/);

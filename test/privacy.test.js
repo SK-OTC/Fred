@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { BRAND } from '../src/share-page.js';
 import { readFileSync } from 'node:fs';
 import worker from '../src/index.js';
 import { createTestDb } from './helpers/d1.js';
@@ -21,7 +22,7 @@ test('GET /privacy is a public page: 200, HTML, cacheable, indexable, no script,
   assert.match(res.headers.get('Content-Security-Policy'), /default-src 'none'/);
   const html = await res.text();
   assert.ok(!/<meta name="robots"/.test(html), 'no noindex tag either');
-  assert.ok(!/<script|<img|<iframe|https?:\/\/[^"' ]*\.(js|css|png|woff)/i.test(html), 'no scripts, images or outside files');
+  assert.ok(!/<script|<img|<iframe|https?:\/\/[^"' ]*\.(js|css|png|woff)/i.test(html.replace(BRAND, '')), 'no scripts, images (but the logo) or outside files');
   assert.match(html, /<title>Privacy policy<\/title>/);
   assert.match(html, /Last updated 20 November 2026/);
 });

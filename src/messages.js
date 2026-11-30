@@ -46,8 +46,9 @@ export function confirmationText(m, { header = 'Meeting scheduled', extraLines =
  * Public post for the meeting's channel: name, time, location, and any warning. With `ping`, the meeting's roles are mentioned first
  * (the caller must also allow those mentions: allowedMentionsFor(m, { ping: true })).
  */
-export function publicNoticeText(m, { header = 'New meeting', warning = null, ping = false } = {}) {
+export function publicNoticeText(m, { header = 'New meeting', warning = null, ping = false, changedBy = null } = {}) {
   let text = `${ping ? roleMention(m) : ''}**${header}: ${m.name}**\nWhen: ${ts(m.start_at, 'F')} (${ts(m.start_at, 'R')})` + whereLine(m);
+  if (changedBy) text += `\nChanged by <@${changedBy}>`;
   if (warning) text += `\nHeads up: ${warning}`;
   return text;
 }
@@ -97,9 +98,12 @@ export function recordingStatusLine(r) {
     case 'started':
       return `🔴 Recording: the bot is joining ${vc} to record and transcribe this meeting${setup}. Leave the call if you do not agree.${fallback}`;
     case 'already':
-      return r.alreadyStatus === 'failed'
-        ? '⚠️ Not recorded: the recorder could not be started.'
-        : `🔴 Recording: this meeting's recording in ${vc} has already been started${setup}.`;
+      if (r.alreadyStatus === 'failed') return `⚠️ Not recorded: the recorder could not be started.${fallback}`;
+      if (!r.firstReport) return `🔴 Recording: this meeting's recording in ${vc} has already been started${setup}.`;
+      // Started by the meeting's early 'record' job: the channel hears of it now, so it gets the same notice as a new recording.
+      return r.early
+        ? `🔴 Recording: the bot joins ${vc} two minutes before the start to record and transcribe this meeting${setup}. Leave the call if you do not agree.${fallback}`
+        : `🔴 Recording: the bot is joining ${vc} to record and transcribe this meeting${setup}. Leave the call if you do not agree.${fallback}`;
     case 'other_server':
       return '⚠️ Not recorded: the location links to a channel in another server.';
     case 'busy_channel':

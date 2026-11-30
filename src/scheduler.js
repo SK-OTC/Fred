@@ -16,6 +16,7 @@ import {
   replaceJobs,
   retryJobLater,
   updateMeeting,
+  RECORD_LEAD_SEC,
 } from './store.js';
 import { allowedMentionsFor, recordingStatusLine, reminderText, startText } from './messages.js';
 import { autoRecord } from './auto-record.js';
@@ -32,7 +33,11 @@ export const backoffSec = (attempts) => Math.min(60 * 2 ** (attempts - 1), 900);
 /** A job only counts if the meeting still has exactly the time it was scheduled for. */
 function isCurrent(job, meeting) {
   const expected =
-    job.kind === 'reminder' ? meeting.start_at - meeting.reminder_minutes * 60 : meeting.start_at;
+    job.kind === 'reminder'
+      ? meeting.start_at - meeting.reminder_minutes * 60
+      : job.kind === 'record'
+        ? meeting.start_at - RECORD_LEAD_SEC
+        : meeting.start_at;
   return expected === job.fire_at;
 }
 
@@ -69,6 +74,21 @@ async function processJob({ db, discord, nowSec, recorder = null }, job, summary
     return finish('skipped', `too late to send (${lateBy})`, { advance: true, meeting });
   }
 
+  // RECORD_LEAD_SEC before the start, start the recorder so it is in the call when the meeting begins. Nothing is posted: the
+  // start message reports the recording (autoRecord finds this session for the same occurrence and says it has started). If the
+  // recorder could not start now (say another recording in the server has not ended yet), the start job simply tries again, so
+  // this job never retries and never fails.
+  if (job.kind === 'record') {
+    try {
+      const r = await autoRecord({ db, discord, recorder, meeting, fireAt: meeting.start_at, nowSec });
+      console.log(`early record meeting ${meeting.id}: ${r.started ? 'started' : `not started (${r.reason})`}`);
+      return finish(r.started || r.code === 'already' ? 'sent' : 'skipped', r.started ? null : r.reason);
+    } catch (e) {
+      console.error(`early record meeting ${meeting.id} failed unexpectedly: ${String(e?.name ?? 'Error')}`);
+      return finish('skipped', 'something went wrong while starting the recorder');
+    }
+  }
+
   // At the start time, record the meeting if its location is a link to a usable Discord voice channel. This never decides the job's
   // outcome: the start message below is posted either way, and an error here is only logged (reason phrases, never the location).
   // The outcome IS shown: one fixed line under the start message (recording, or why not, and any fallback to the Default setup).
@@ -77,7 +97,7 @@ async function processJob({ db, discord, nowSec, recorder = null }, job, summary
   let recordingLine = null;
   if (job.kind === 'start') {
     try {
-      const r = await autoRecord({ db, discord, recorder, meeting, fireAt: job.fire_at, nowSec });
+      const r = await autoRecord({ db, discord, recorder, meeting, fireAt: job.fire_at, nowSec, firstReport: job.attempts === 1 });
       console.log(`auto-record meeting ${meeting.id}: ${r.started ? `started${r.fallback ? ' (named setup missing: Default used)' : ''}` : `not started (${r.reason})`}`);
       recordingLine = recordingStatusLine(r);
     } catch (e) {

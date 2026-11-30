@@ -49,7 +49,8 @@ import {
   skipText,
 } from './messages.js';
 import { DEFAULT_DURATION_MIN, parseDuration, parseReminder } from './duration.js';
-import { canManageOwner, fail, optionMap, reply } from './replies.js';
+import { canManageOwner, fail, hasManagePerms, optionMap, reply } from './replies.js';
+import { helpText } from './help.js';
 import { cmdStartRecording, cmdStopRecording } from './recording-commands.js';
 import { NOT_ENABLED, cmdCalendar, cmdCalendarButton, cmdGuests, followupFrom, newEventId, resolveCalendarAccount, resolveTeam, suggestTeams } from './calendar-commands.js';
 import { ONLY_DISCORD_LOCATION, cmdRecording, planRecordingSetup } from './named-setup-commands.js';
@@ -78,6 +79,9 @@ const COMMON_ZONES = [
 ];
 
 const canManage = (interaction, meeting, userId) => canManageOwner(interaction, meeting.created_by, userId);
+
+/** The /update-meeting options anyone in the server may use, even on a meeting they did not create. */
+const TIME_OPTIONS = ['date', 'time', 'timezone', 'apply_to'];
 
 // ---------- shared input handling ----------
 
@@ -162,7 +166,7 @@ async function teamLine(db, meeting) {
  * Private confirmation to the person running the command, plus a public notice in the
  * meeting's channel (name, time, location, warning).
  */
-async function confirmAndAnnounce(ctx, meeting, { header, publicHeader, reminderScheduled, ambiguous, extraLines = [], pingRoles = false }) {
+async function confirmAndAnnounce(ctx, meeting, { header, publicHeader, reminderScheduled, ambiguous, extraLines = [], pingRoles = false, changedBy = null }) {
   const { discord } = ctx;
   const warning = meeting.reminder_minutes > 0 && !reminderScheduled ? NO_REMINDER_WARNING : null;
 
@@ -172,7 +176,7 @@ async function confirmAndAnnounce(ctx, meeting, { header, publicHeader, reminder
 
   const posted = await discord.postMessage(meeting.channel_id, {
     // Only a NEW meeting pings its roles here (the roles also ping at the reminder and at the start). The private reply never pings.
-    content: publicNoticeText(meeting, { header: publicHeader, warning, ping: pingRoles }),
+    content: publicNoticeText(meeting, { header: publicHeader, warning, ping: pingRoles, changedBy }),
     allowedMentions: allowedMentionsFor(meeting, { ping: pingRoles }),
   });
   text += posted.ok
@@ -295,8 +299,16 @@ async function cmdUpdate(ctx, o) {
 
   const meeting = await findActiveMeetingByName(db, guildId, o.name ?? '');
   if (!meeting) return fail(`I can't find an active meeting named **${normalizeName(o.name ?? '')}**. Try \`/upcoming-meetings\`.`);
-  if (!canManage(interaction, meeting, userId)) {
-    return fail('Only the person who created this meeting, or someone with Manage Server, can change it.');
+  // Anyone in the server may move a meeting's date or time. Everything else stays with its creator or someone with Manage Server.
+  const managing = canManage(interaction, meeting, userId);
+  if (!managing) {
+    const others = Object.keys(o).filter((k) => k !== 'name' && o[k] !== undefined && !TIME_OPTIONS.includes(k));
+    if (others.length) {
+      return fail(
+        `Anyone can move this meeting's \`date\` or \`time\`, but only the person who created it, or someone with Manage Server, ` +
+          `can change ${others.map((k) => `\`${k}\``).join(', ')}.`,
+      );
+    }
   }
 
   const changes = {};
@@ -461,12 +473,16 @@ async function cmdUpdate(ctx, o) {
 
   // A change guests can see is sent to Google AS the calendar's owner: their account emails the update (and invites anyone added),
   // with the new name and place. So only the owner may make it, even if someone else created the meeting or has Manage Server.
+  // A move (new start time or time zone) is the exception: like a cancellation it carries no text of the mover's, so anyone may.
   // Everyone allowed to edit can still change what stays in Discord (reminder, pings), and can cancel the meeting.
-  if (synced && guestVisible && meeting.gcal_owner_id !== userId) {
+  const ownerOnly = ['name', 'location', 'duration_min', 'guest_team_key', 'channel_id', 'gcal_meet'].some(
+    (k) => k in changes && !sameValue(changes[k], meeting[k]),
+  );
+  if (synced && ownerOnly && meeting.gcal_owner_id !== userId) {
     return fail(
-      `This meeting is on <@${meeting.gcal_owner_id}>'s Google Calendar. Changes to its name, time, place, length, guests, channel or ` +
+      `This meeting is on <@${meeting.gcal_owner_id}>'s Google Calendar. Changes to its name, place, length, guests, channel or ` +
         'Meet link are sent to Google as them (their account emails the guests), so only they can make those changes. ' +
-        'You can still change its reminder or pings, or cancel it with `/cancel-meeting`.',
+        'You can still move its date or time, change its reminder or pings, or cancel it with `/cancel-meeting`.',
     );
   }
 
@@ -516,6 +532,8 @@ async function cmdUpdate(ctx, o) {
     reminderScheduled,
     ambiguous,
     extraLines,
+    // Someone other than the creator moved it: say who in the public notice (a mention that never pings).
+    changedBy: userId !== meeting.created_by ? userId : null,
   });
 }
 
@@ -967,6 +985,8 @@ export async function handleInteraction(interaction, { db, discord, bridge = nul
       return cmdStopRecording(ctx, o);
     case 'recording':
       return cmdRecording(ctx, options?.[0]?.name, optionMap(options?.[0]?.options));
+    case 'help':
+      return reply(helpText({ admin: hasManagePerms(interaction) }), { ephemeral: true });
   }
   return fail("I don't know that command.");
 }

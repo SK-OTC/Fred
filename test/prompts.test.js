@@ -80,7 +80,7 @@ test('the final-notes prompts: specific bullets, names, the format with one "Nex
   assert.match(FINAL_FORMAT, /the proposal, the reasons for it, the objections, any alternative, and what is still needed to decide/);
   assert.match(FINAL_FORMAT, /a code review someone said they would do once the work is ready \(for example once it is set to In Review\), and state that condition/);
   assert.match(FINAL_FORMAT, /One task shared by several people is ONE line/);
-  assert.match(FINAL_FORMAT, /Joining or attending a meeting is never a next step: write an agreed next meeting as a topic bullet/);
+  assert.match(FINAL_FORMAT, /Joining or attending a meeting is never a next step: when a next meeting is agreed or announced with a day or time, always write it as a topic bullet/);
   assert.match(FINAL_FORMAT, /leave out a meeting that was only floated; booking or arranging a meeting can be a next step/);
   assert.match(FINAL_FORMAT, /every task that belongs to the leave-out list above \(a favour, a job application\)/);
   assert.match(FINAL_FORMAT, /the calendar above is for converting words people said, never a source of due dates/);

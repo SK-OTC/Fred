@@ -301,8 +301,8 @@ different licence for its hosted service; the Hugging Face model card governs th
   (escaping, CSP, contrast of the colours) and the `/admin` editing (including that the transcript never changes), against an
   in-memory D1 stand-in (`test/helpers/d1.js`). Migration `0012` is also tested for keeping existing setups.
 * **What gets sent where:** `test/delivery.test.js` runs `finishSession` with fakes for every save/post combination (order of
-  the save and the message, one message with the link, the 2000-character limit, the private-message path, failures), and
-  `test/summary-message.test.js` covers the truncation at the exact limits.
+  the save and the message, one short message with the link, the private-message path, failures), and
+  `test/summary-message.test.js` covers that message (title, date, link, the fallbacks).
 * **Google Calendar:** the token encryption, the sign-in link and callback (one-time state, replay, expiry, a missing refresh
   token, an unticked calendar box), refreshing access tokens and their retries, creating, changing and cancelling events against
   a fake Google Calendar API, the sync queue through both routes (Google sign-in and the Apps Script bridge), the lost-sign-in
@@ -399,9 +399,13 @@ the session then ends as failed with that reason. The transcript heading is the 
 
 ### Scheduled meetings that record by themselves
 
-When a scheduled meeting's start time comes (the cron runs once a minute, and a start job up to 10 minutes late still counts),
-the bot checks the meeting's **`location`**. If it is a link to a Discord voice channel, it starts a recording exactly as
-`/start-recording` would. The link must be the whole location, in this form (what Discord's "Copy Link" gives):
+**Two minutes before** a scheduled meeting's start time (its `record` job; the cron runs once a minute, and a job up to 10
+minutes late still counts), the bot checks the meeting's **`location`**. If it is a link to a Discord voice channel, it starts a
+recording exactly as `/start-recording` would, so the recorder (about a minute to join) is in the call when the meeting begins.
+Talk before the start is recorded and kept in the transcript; the transcript's clock starts when the first person joins, and the
+recorder waits up to 15 minutes for someone to come. Nothing is posted at that point. At the start time the start job tries again
+if the early start was refused (for example because another recording in the server had not ended yet), and either way it
+reports the outcome. The link must be the whole location, in this form (what Discord's "Copy Link" gives):
 `https://discord.com/channels/<server id>/<voice channel id>`. Anything else (a Google Meet or Zoom link, a message link, a
 `<#channel>` mention, plain text) never records, and the normal "starting now" message is posted with nothing added.
 
@@ -410,8 +414,11 @@ is already being recorded in this server (so the bot never joins a second call o
 recording setup used, or `⚠️ Not recorded: …` with a fixed reason (never an error text). The `/new-meeting` reply already says
 whether the meeting will record, with which setup, and where its results will go.
 
-**Never twice.** The database allows one recording session per meeting occurrence (meeting + start time). A start job delivered
-twice, or retried because its message failed, finds that session and says "already started" instead of recording again. A GitHub
+**Never twice.** The database allows one recording session per meeting occurrence (meeting + start time; the early `record` job
+uses the start time too). The start job finds the session the early job made and reports it as a new recording, with the "leave
+the call if you do not agree" notice. A start job delivered twice, or retried because its message failed, finds that session and
+says "already started" instead of recording again. The `record` job only exists while the location is a voice channel link, and
+moves with the meeting (migration 0027 added it as a job kind). A GitHub
 job that is re-run after its session ended is refused by the Worker (HTTP 409) and exits without joining or posting.
 
 Who can schedule meetings, and so who can trigger a recording, is whatever you allow in Discord's command permissions; the bot's
@@ -547,9 +554,11 @@ delete the Google event (guests get Google's invite, update and cancellation ema
   Access tokens are never stored; one is fetched only when about to call Google.
 - Teams are never mixed. A sign-in is used only for the Discord server it was made in, and an event only invites the guest team
   of its own server.
-- Only the PM whose calendar holds a meeting can change what its guests see (name, time, place, length, guests, channel, Meet
-  link), because Google sends those updates from that PM's account. Others who may edit the meeting (its creator, or someone with
-  Manage Server) can still change its reminder and pings, and cancel it. A guest team change likewise updates only the changer's
+- Only the PM whose calendar holds a meeting can change what its guests see (name, place, length, guests, channel, Meet link),
+  because Google sends those updates from that PM's account. A move (new date, time or time zone) is the exception: like a
+  cancellation it carries no text of the mover's, so anyone in the server can make it, and it is still sent through the PM's
+  calendar. Others who may edit the meeting (its creator, or someone with Manage Server) can still change its reminder and pings,
+  and cancel it. A guest team change likewise updates only the changer's
   own synced meetings; the others get the new guest list the next time their owner changes them.
 - A weekly cron (`0 6 * * 1`, Mondays 06:00 UTC) refreshes every connected PM's token once and logs one line per PM:
   `calendar keep-alive: user=<id> token_age_days=<n> result=<ok|invalid_grant|error:...>`, then a summary line. At most 10 PMs per
@@ -626,7 +635,7 @@ npm run register            # registers the slash commands (/calendar takes an o
 Every saved transcript gets a private page at `https://<your worker>/t/<token>` showing the summary and action items,
 plus a box to **ask questions about the meeting**. The full transcript is **not** shown on the page (it stays in the
 database, and in Discord as the file the bot posted). The recorder posts the link in
-**one message together with the summary** (see below). It is made when the transcript is stored, so it needs `WORKER_URL` and
+**one short message with the meeting's title and date** (see below). It is made when the transcript is stored, so it needs `WORKER_URL` and
 `WORKER_SHARED_SECRET` to be set on GitHub.
 
 **How the page looks.** A dark page with a centred note column (title, a people chip, a date chip, then the summary with
@@ -639,11 +648,13 @@ That screenshot was **light** mode, so the light colours were sampled from its p
 (lightness mirrored in OKLab, `L' = 0.20 + 0.75 x (1 - L)`, hue and chroma kept; small text lifted until it reaches 4.5:1
 contrast). They are not that product's own dark colours. All colours are variables at the top of `src/share-page.js`.
 
-**The summary message.** After the transcript is saved, the recorder posts one message that holds the summary and the link
-(a hyperlink, "Full summary and Q&A", so only that text shows; the `<...>` around its address stops Discord adding a preview card). Discord allows "up to 2000 characters" of message content
-(<https://docs.discord.com/developers/resources/message>), so when the summary does not fit, only the copy **in Discord** is cut:
-at a line boundary, with a trailing `…`, leaving room for the whole link. The web page always shows the full summary. The link
-expires after `SHARE_LINK_DAYS` (default 30).
+**The summary message.** After the transcript is saved, the recorder posts one short message: the meeting's **title** (the
+summary's own first line, the same title the web page shows; "<voice channel> meeting" when there is none), its **date and start
+time** (a Discord timestamp, so each reader sees their own time zone), and the link (a hyperlink, "Full summary and Q&A", so only
+that text shows; the `<...>` around its address stops Discord adding a preview card). The summary itself is **not** in the
+message (since 2026-11-30): it is read on the web page. If the summary failed, one line under the date says so. The link expires
+after `SHARE_LINK_DAYS` (default 30). With no link (saving off, or the save failed) the whole summary is posted instead, over as
+many messages as it needs.
 
 **Editing the summary: `/t/<token>/admin`.** Add `/admin` to the end of the link. The summary appears exactly as readers see
 it, and you edit it in place, as in Granola: click and type, select text for a toolbar (bold, italic, underline,
@@ -702,7 +713,7 @@ How it is protected:
 * **Same "not available" page** for a wrong, expired, revoked or malformed link, so nobody can probe for real ones.
 * **Expires.** Links stop at their expiry time. There is **no way to turn one off before it expires**, so treat a link like a
   password. At most 10 live links per transcript. Deleting a transcript deletes its links.
-* **The page has no images, one link (the VC Bot name in the top bar, which goes to the home page `/`), one tiny script, and
+* **The page has one image (Fred, the logo, inlined as a `data:` image from `src/fred-logo.js`; the CSP allows images from `data:` only), one link (the logo and name in the top bar, which goes to the home page `/`), one tiny script, and
   its forms post only back to itself.** The script
   (`src/chat-script.js`) is allowed by the Content-Security-Policy **only by its SHA-256 hash**, so no other script can run
   even if some text were ever not escaped; it may only fetch from the page's own address, and it puts reader text on the page
@@ -815,14 +826,16 @@ Llama 3.3 with the same prompts stayed vague. Temperature 0 did not make Gemma's
   Decisions / Action items / Open questions instead; both are still read.
 * **Clean-up in code after the model** (`pipeline/summary.mjs`, `pipeline/dates.mjs`), because the model ignores these
   rules some of the time: a weekday/date pair that disagree is corrected; a due date on the meeting's own day is removed
-  unless "today", "tonight" or "end of day" was said within 60 seconds; a next step that is only joining or attending a
-  meeting is removed (booking one stays); the same task given to two people at the same moment becomes one line with both
+  unless "today", "tonight" or "end of day" was said within 60 seconds; a next step that is only joining or attending a meeting, or only states when the next one is ("All: next
+  meeting on Tuesday at 11:00"), is removed (booking one stays); the same task given to two people at the same moment becomes one line with both
   owners; unmatched next steps are marked "(unverified)"; then the timestamps are removed.
 * **What the prompts ask for** (`pipeline/prompts.mjs`; `test/prompts.test.js` pins each rule): the meeting context (UTC
   date, a list of the next seven days' dates to copy from, length, speakers, setup name); specific bullets, never one that
   only names a topic; a leave-out list (joining trouble, small talk, hobbies, job applications and resumes, personal
   favours, anything someone asked to keep private), because the notes are shared; people who are only mentioned are named,
-  and a nickname is matched to its speaker when the transcript makes it clear; nothing invented; the team's glossary
+  and a nickname is matched to its speaker when the transcript makes it clear; nothing invented, not even a tool nobody
+  named; status exactly as stated (something "not yet" or "later" is postponed, never working); an instruction given to a
+  named person is their next step; an announced next meeting is a topic bullet; the team's glossary
   spellings. The one example uses invented names.
 * **Dates are checked in code.** A model still wrote "Friday 28 November" for Friday the 27th. After the notes are written,
   every "weekday + date" whose weekday and date disagree is corrected to the nearest date with that weekday

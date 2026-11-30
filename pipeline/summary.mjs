@@ -195,8 +195,11 @@ export function dropAttendanceSteps(text) {
   const at = s.search(/\*\*(?:Next steps|Action items)\*\*/i);
   if (at < 0) return { text: s, dropped: 0 };
   const ATTEND = /^(\s*[-*]\s+)[^:\n]{1,80}:\s+(?:join|attend|be (?:at|in|present (?:at|in))|participate in|take part in)\b[^\n]*?\b(?:meeting|call|stand-?ups?|session|sync|check-?in)\b/i;
+  // "All: next meeting on Tuesday at 11:00": a step that only states when the next meeting is
+  // (or "Unassigned: meeting, Tuesday 1 December at 11:00")
+  const NEXT_MEETING = /^\s*[-*]\s+[^:\n]{1,80}:\s+(?:(?:the\s+)?next\s+(?:team\s+)?(?:meeting|call|stand-?up|session|sync|check-?in)\b|(?:team\s+)?(?:meeting|call|stand-?up)(?:,|\s+(?:on|at)\b))/i;
   const lines = s.slice(at).split('\n');
-  const kept = lines.filter((l) => !ATTEND.test(l));
+  const kept = lines.filter((l) => !ATTEND.test(l) && !NEXT_MEETING.test(l));
   const dropped = lines.length - kept.length;
   if (dropped && !kept.slice(1).some((l) => /^\s*[-*]\s+/.test(l))) kept.splice(1, 0, '- None recorded');
   return { text: s.slice(0, at) + kept.join('\n'), dropped };

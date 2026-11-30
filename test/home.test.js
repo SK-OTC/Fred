@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { BRAND, ICON_LINK } from '../src/share-page.js';
 import worker from '../src/index.js';
 import { createTestDb } from './helpers/d1.js';
 import { checkDatabase, homePage } from '../src/home-page.js';
@@ -14,10 +15,10 @@ test('GET / is the home page: 200, HTML, same shell as the transcript page, no s
   assert.match(res.headers.get('Cache-Control'), /no-store/, 'a status page must be fresh');
   assert.match(res.headers.get('Content-Security-Policy'), /default-src 'none'/);
   const html = await res.text();
-  assert.match(html, /<header class="top"><a class="brand" href="\/">VC Bot<\/a><\/header>/);
-  assert.match(html, /<div class="layout solo"><main class="note"><div class="article"><h1>VC Bot<\/h1>/);
+  assert.ok(html.includes(`<header class="top">${BRAND}</header>`));
+  assert.match(html, /<div class="layout solo"><main class="note"><div class="article"><h1>Fred<\/h1>/);
   assert.match(html, /<h2><span class="hash" aria-hidden="true">#<\/span>Status<\/h2>/);
-  assert.ok(!/<script|<img|<iframe/i.test(html));
+  assert.ok(!/<script|<img|<iframe/i.test(html.replace(BRAND, '')), 'no script, and no image but the logo');
   assert.ok(html.includes('<a href="/privacy">Privacy policy</a>'));
 });
 

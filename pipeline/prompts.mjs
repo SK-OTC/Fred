@@ -38,9 +38,9 @@ export function contextBlock(meeting = {}) {
 
 const LINE_FORMAT = 'Each transcript line looks like "[hh:mm:ss] Name: what they said". The transcript is automatic, so words can be misheard; leave out anything you cannot make sense of.';
 
-export const PURPOSE = `First work out the meeting's purpose (a demo, a planning session, a status check). Write notes about the work: what was shown or reported, what was concluded, what is still outstanding, problems found, who must talk to whom, and dates. Leave out completely, even when they take many minutes: joining and audio trouble, waiting, greetings, small talk, hobbies and TV, job applications, job and freelance platforms, resumes and career advice, personal favours between attendees (such as one person checking a website or an account for another), and anything someone asked to keep private. These notes are shared with the team.`;
+export const PURPOSE = `First work out the meeting's purpose (a demo, a planning session, a status check). Write notes about the work: what was shown or reported, what was concluded, what is still outstanding, problems found, who is responsible for which part (when someone's role or job in the project is stated), who must talk to whom, and dates. Leave out completely, even when they take many minutes: joining and audio trouble, waiting, greetings, small talk, hobbies and TV, job applications, job and freelance platforms, resumes and career advice, personal favours between attendees (such as one person checking a website or an account for another), and anything someone asked to keep private. These notes are shared with the team.`;
 
-export const SPECIFIC = `Be specific. A bullet that only names a topic ("Output format discussed") is not allowed: say WHAT was said about it, with the numbers, limits, tools, file or branch names, dates and reasons that were mentioned. For every problem, change or decision, include the cause or reason that was given, as a sub-bullet when it is a separate fact. Keep the time zones people mention and the time zone of any deadline. Combine several lines about the same point into one bullet. Use only the transcript: never invent owners, deadlines, numbers or names.`;
+export const SPECIFIC = `Be specific. A bullet that only names a topic ("Output format discussed") is not allowed: say WHAT was said about it, with the numbers, limits, tools, file or branch names, dates and reasons that were mentioned. For every problem, change or decision, include the cause or reason that was given, as a sub-bullet when it is a separate fact. Keep the time zones people mention and the time zone of any deadline. Report status exactly as people stated it: when someone says a feature is not done, not possible yet, or will come later, write it as not done or postponed, never as working. Combine several lines about the same point into one bullet. Use only the transcript: never invent owners, deadlines, numbers or names, and never name a tool, product or service that nobody mentioned.`;
 
 export const NAMES = `Names: use the people named in the transcript, including people who are only mentioned (someone to ask, someone who will join). A speaker may be called by another name in conversation, for example a short name; when the transcript makes that clear (someone is greeted by that name and that speaker answers), write it once as "Short name (Discord name)" and then the short name. Never invent a name.`;
 
@@ -67,7 +67,7 @@ Then this section, with exactly this bold heading:
 
 **Next steps**
 - Owner: task, with the detail and due date needed to act on it [hh:mm:ss]
-Each next step ends with ONE timestamp in the form [hh:mm:ss] (for example [00:34:18]; never a range, never [mm:ss]): the line where it was agreed. Include every task someone said they would do or was asked to do, including sending something and talking to someone outside the meeting; never turn a topic into a task nobody took on. Also include a code review someone said they would do once the work is ready (for example once it is set to In Review), and state that condition. Where it helps, say what the task is for, such as "needed to decide ...". One task shared by several people is ONE line, such as "Lena, Omar Haddad: ..."; never list the same task twice. Joining or attending a meeting is never a next step: write an agreed next meeting as a topic bullet (its day, who joins and what it replaces or covers), and leave out a meeting that was only floated; booking or arranging a meeting can be a next step. Leave out every task that belongs to the leave-out list above (a favour, a job application). At most 10 next steps. Every line starts with the owner, a person's name; use "Unassigned" if nobody took it. Add a due date only if someone said one for THAT task (turn "tomorrow" into a date); the calendar above is for converting words people said, never a source of due dates. Write "None recorded" if there are none.
+Each next step ends with ONE timestamp in the form [hh:mm:ss] (for example [00:34:18]; never a range, never [mm:ss]): the line where it was agreed. Include every task someone said they would do or was asked to do, including sending something and talking to someone outside the meeting; never turn a topic into a task nobody took on. An instruction given to a named person ("make sure...", "you should...", "can you...") is that person's task even if they did not answer; write one line for each separate fix or feature they were asked for. Also include a code review someone said they would do once the work is ready (for example once it is set to In Review), and state that condition. Where it helps, say what the task is for, such as "needed to decide ...". One task shared by several people is ONE line, such as "Lena, Omar Haddad: ..."; never list the same task twice. Joining or attending a meeting is never a next step: when a next meeting is agreed or announced with a day or time, always write it as a topic bullet (its day and time, who joins and what it covers), and leave out a meeting that was only floated; booking or arranging a meeting can be a next step. Leave out every task that belongs to the leave-out list above (a favour, a job application). At most 10 next steps. Every line starts with the owner, a person's name; use "Unassigned" if nobody took it. Add a due date only if someone said one for THAT task (turn "tomorrow" into a date); a date said about one person's work is never the due date of another task discussed nearby; the calendar above is for converting words people said, never a source of due dates. Write "None recorded" if there are none.
 
 No other sections. Keep the whole answer under ${words} words.`;
 export const FINAL_FORMAT = finalFormat(450);
@@ -88,14 +88,18 @@ Transcript:
 [00:04:24] Lena: Then cap audio at 0.5x to 2x, and the audio length must still match the clip.
 [00:04:31] Omar Haddad: I can have that by tomorrow.
 [00:04:35] Lena: Set it to In Review when it's done and I'll review it.
+[00:04:37] Lena: Maya, make sure the export button stays disabled until the upload finishes.
+[00:04:39] Maya: Sure. GIF export isn't possible yet, I'll add it later.
 [00:04:40] Maya: Did anyone watch the match last night?
 [00:04:44] Omar Haddad: Don't remind me, we lost three nil.
+[00:04:50] Lena: Okay, see you all tomorrow at 10.
 Notes:
 Export settings, preview approach and speed per segment
 
 **Export settings**
 - Output is 1080p for now; 2K and 4K follow once encoding is stable
 - All encoding stays on the server with FFmpeg, not in the browser, so fonts render the same everywhere
+- GIF export is not possible yet; Maya plans to add it later
 
 **Preview: in the browser or on the server**
 - Proposal (Raj, reported by Omar Haddad): a browser preview, so edits show instantly
@@ -108,10 +112,14 @@ Export settings, preview approach and speed per segment
   - Audio breaks below 0.5x, so audio is capped at 0.5x to 2x
 - Audio length must still match the clip after a speed change
 
+**Next meeting**
+- Wednesday 9 March at 10:00, the whole team
+
 **Next steps**
 - Lena: ask Raj how often people preview, needed to choose between a browser and a server preview, before Thursday 10 March [00:04:05]
 - Oz: finish speed per segment with the audio cap and the length check by Wednesday 9 March [00:04:31]
 - Lena: review speed per segment once Oz sets it to In Review [00:04:35]
+- Maya: keep the export button disabled until the upload finishes [00:04:37]
 (Left out: the football chat [00:04:40].)
 
 The "(Left out: ...)" line explains the example. Do not write one in your notes.`;

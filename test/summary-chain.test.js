@@ -627,6 +627,10 @@ test('a next step that is only joining a meeting is removed; booking one stays',
     'topic bullets, booking a meeting and "join" used for something else all stay',
   );
   assert.equal(dropAttendanceSteps('**Next steps**\n- Omar: attend the call [00:01:00]').text, '**Next steps**\n- None recorded');
+  // a "task" that only states when the next meeting is (seen 2026-11-30) is attendance too; planning one is not
+  const next = dropAttendanceSteps('**Next steps**\n- All: next meeting on Tuesday 1 December at 11:00 [00:17:39]\n- Unassigned: the next stand-up at 10 [00:01:00]\n- Unassigned: meeting, Tuesday 1 December at 11:00 [00:17:39]\n- Lena: plan the next meeting agenda [00:02:00]\n- Omar: meeting notes template for the wiki [00:03:00]');
+  assert.equal(next.dropped, 3);
+  assert.equal(next.text, '**Next steps**\n- Lena: plan the next meeting agenda [00:02:00]\n- Omar: meeting notes template for the wiki [00:03:00]');
 });
 
 test('chain: the delivered summary has no timestamps and joins a repeated task', async () => {

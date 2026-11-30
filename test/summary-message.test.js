@@ -1,75 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DISCORD_CONTENT_LIMIT, composeSummaryMessage, linkBlock } from '../pipeline/summary-message.mjs';
+import { composeSummaryMessage, linkBlock, messageTitle } from '../pipeline/summary-message.mjs';
 
 const URL_ = `https://worker.example/t/${'A'.repeat(43)}`;
 const EXP = 1_800_000_000;
-const bullets = (n, width = 60) => Array.from({ length: n }, (_, i) => `- point number ${i} ${'x'.repeat(width)} [00:${String(i % 60).padStart(2, '0')}:00]`).join('\n');
+const STARTED = Date.UTC(2026, 10, 23, 15, 0, 0);
+const SUMMARY = 'Export settings and speed per segment\n\n**Export settings**\n- We keep the old presets\n\n**Next steps**\n- Maya: ship it [00:12:00]';
 
-test('the limit used is Discord\'s documented 2000 characters for message content', () => {
-  assert.equal(DISCORD_CONTENT_LIMIT, 2000);
-});
-
-test('a summary that fits is kept whole, with the link after it and no ellipsis', () => {
-  const summary = '**Summary**\n- one [00:00:01]\n\n**Action items**\n- Sam: ship it [00:00:09]';
-  const m = composeSummaryMessage({ summary, url: URL_, expiresAt: EXP });
-  assert.ok(m.startsWith(summary));
-  assert.ok(!m.includes('…'));
-  assert.ok(m.endsWith(`Anyone with the link can open and edit it until <t:${EXP}:D>.`));
+test('the message is the title, the date and the link: the summary itself is not in it', () => {
+  const m = composeSummaryMessage({ summary: SUMMARY, meetingName: 'Sales call', startedAt: STARTED, url: URL_, expiresAt: EXP });
+  assert.equal(
+    m,
+    '**Export settings and speed per segment**\n' +
+      `📅 <t:${STARTED / 1000}:f>\n` +
+      `🔗 [Full summary and Q&A](<${URL_}>)\n` +
+      `Anyone with the link can open and edit it until <t:${EXP}:D>.`,
+  );
+  assert.ok(!m.includes('presets') && !m.includes('Next steps') && !m.includes('Maya'));
   assert.ok(m.includes(`<${URL_}>`), 'the link is wrapped in <...> so Discord shows no preview card');
 });
 
-test('a summary over the limit is cut at a line boundary, marked with an ellipsis, and the whole link block survives', () => {
-  const summary = `**Summary**\n${bullets(80)}`;
-  assert.ok(summary.length > 5000);
-  const m = composeSummaryMessage({ summary, url: URL_, expiresAt: EXP });
-  assert.ok(m.length <= 2000, `message is ${m.length}`);
-  assert.ok(m.endsWith(linkBlock(URL_, EXP)), 'the link text is complete and last');
-  const shown = m.slice(0, m.length - linkBlock(URL_, EXP).length);
-  assert.ok(shown.endsWith('\n…'));
-  for (const line of shown.slice(0, -2).split('\n')) assert.ok(summary.split('\n').includes(line), `a cut line: ${line}`); // only whole lines
-  assert.ok(m.length > 1700, 'uses most of the room');
+test('the title is the summary\'s own first line, with Discord marks removed; else the voice channel\'s name; else a plain fallback', () => {
+  assert.equal(messageTitle('**Budget** *review*\n\n**Budget**\n- a'), 'Budget review');
+  // older summaries start with a heading (no title line), a failed summary is empty
+  assert.equal(messageTitle('**Summary**\n- a', 'Sales call'), 'Sales call meeting');
+  assert.equal(messageTitle('', 'Sales call'), 'Sales call meeting');
+  assert.equal(messageTitle('', ''), 'Meeting summary');
+  assert.equal(messageTitle(null), 'Meeting summary');
 });
 
-test('exact boundaries: one character over the limit is cut, exactly at the limit is not', () => {
-  const room = DISCORD_CONTENT_LIMIT - linkBlock(URL_, EXP).length;
-  const fits = 'a'.repeat(room);
-  const exact = composeSummaryMessage({ summary: fits, url: URL_, expiresAt: EXP });
-  assert.equal(exact.length, 2000);
-  assert.ok(!exact.includes('…'));
-  const over = composeSummaryMessage({ summary: `${fits}\nb`, url: URL_, expiresAt: EXP });
-  assert.ok(over.length <= 2000);
-  assert.ok(over.includes('…'));
-  assert.ok(over.endsWith(linkBlock(URL_, EXP)));
+test('a note (why there is no summary) goes between the date and the link', () => {
+  const m = composeSummaryMessage({ summary: '', meetingName: 'Lounge', startedAt: STARTED, url: URL_, note: 'Summary unavailable (the model timed out).' });
+  assert.deepEqual(m.split('\n').slice(0, 3), ['**Lounge meeting**', `📅 <t:${STARTED / 1000}:f>`, 'Summary unavailable (the model timed out).']);
+  assert.ok(m.endsWith(linkBlock(URL_)));
 });
 
-test('a heading left alone at the cut is dropped, so a section never ends on its own title', () => {
-  const room = DISCORD_CONTENT_LIMIT - linkBlock(URL_, EXP).length - 2;
-  const first = 'z'.repeat(room - 20);
-  const m = composeSummaryMessage({ summary: `${first}\n**Decisions**\n- ${'y'.repeat(100)}`, url: URL_, expiresAt: EXP });
-  assert.ok(!m.includes('**Decisions**'));
-  assert.ok(m.startsWith(first));
-});
-
-test('one huge first line is cut inside the line, never in the middle of an emoji, and still ends with the link', () => {
-  const summary = '😀'.repeat(3000);
-  const m = composeSummaryMessage({ summary, url: URL_, expiresAt: EXP });
-  assert.ok(m.length <= 2000);
-  assert.ok(m.endsWith(linkBlock(URL_, EXP)));
-  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(m), 'no broken surrogate pair');
-});
-
-test('no expiry given: the link block has no date; an empty summary leaves just the link', () => {
+test('no expiry: the link line has no date; no usable start time: no date line', () => {
   assert.ok(!linkBlock(URL_).includes('<t:'));
-  const m = composeSummaryMessage({ summary: '  ', url: URL_ });
-  assert.ok(m.includes(URL_));
-  assert.ok(!m.includes('…'));
+  const m = composeSummaryMessage({ summary: SUMMARY, startedAt: undefined, url: URL_ });
+  assert.ok(!m.includes('📅'));
+  assert.ok(m.startsWith('**Export settings and speed per segment**\n🔗'));
 });
 
-test('a different limit is honoured, and the link is kept even if the limit is absurdly small', () => {
-  const m = composeSummaryMessage({ summary: bullets(10), url: URL_, expiresAt: EXP, limit: 600 });
-  assert.ok(m.length <= 600);
-  assert.ok(m.endsWith(linkBlock(URL_, EXP)));
-  const tiny = composeSummaryMessage({ summary: bullets(10), url: URL_, expiresAt: EXP, limit: 50 });
-  assert.ok(tiny.includes(`<${URL_}>`));
+test('the message stays far under Discord\'s 2000-character limit even with the longest title', () => {
+  const longTitle = 'x'.repeat(150); // MAX_TITLE_CHARS in src/share-page.js
+  const m = composeSummaryMessage({ summary: `${longTitle}\n\n**A**\n- b`, startedAt: STARTED, url: URL_, expiresAt: EXP, note: 'Summary unavailable (something).' });
+  assert.ok(m.length < 500, `message is ${m.length}`);
 });

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { BRAND, ICON_LINK } from '../src/share-page.js';
 import { EDITOR_SCRIPT } from '../src/editor-script.js';
 import worker from '../src/index.js';
 import { createTestDb } from './helpers/d1.js';
@@ -100,7 +101,7 @@ test('GET /t/<token>/admin shows the summary as readers see it, editable, plus t
   assert.ok(!html.includes('Restore the generated summary'), 'nothing to restore before an edit');
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
   assert.deepEqual(scripts, [EDITOR_SCRIPT], 'the only script is the editor, allowed by its hash');
-  assert.ok(!/<a[\s>]|<img/i.test(html.replace('<a class="brand" href="/">VC Bot</a>', '')));
+  assert.ok(!/<a[\s>]|<img/i.test(html.replace(BRAND, '').replace(ICON_LINK, '')));
   // the page has no way to send transcript text anywhere: its only fields are the summary text box and the AI instruction
   const fields = [...html.matchAll(/<(?:textarea|input)[^>]*name="([^"]+)"/g)].map((m) => m[1]);
   assert.ok(fields.includes('summary') && fields.every((f) => f === 'summary' || f === 'ai'), fields.join(','));
@@ -144,10 +145,10 @@ test('everything shown on the admin page is escaped, including a draft that was 
   const path = await stored(t);
   await t.form(`${path}/admin`, { summary: `**${evil}**\n- ${evil}` });
   const html = await (await t.send(`${path}/admin`)).text();
-  assert.ok(!html.includes('<script>alert') && !html.includes('<img'));
+  assert.ok(!html.includes('<script>alert') && !html.replace(BRAND, '').includes('<img'));
   assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
   const shown = await (await t.send(path)).text();
-  assert.ok(!shown.includes('<script>alert') && !shown.includes('<img'));
+  assert.ok(!shown.includes('<script>alert') && !shown.replace(BRAND, '').includes('<img'));
   assert.equal((shown.match(/<script/g) ?? []).length, 1, 'only the page\'s own script, never the edit');
   // an empty edit is refused and the (escaped) draft comes back
   const refused = await t.form(`${path}/admin`, { summary: '   ' });

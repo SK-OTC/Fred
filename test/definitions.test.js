@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { COMMANDS } from '../src/definitions.js';
+import { helpText } from '../src/help.js';
 
 // Discord rejects the whole registration if any of these structural rules is broken, and the
 // registration script is the one step that cannot be exercised without a real Discord app.
@@ -32,7 +33,7 @@ test('command definitions satisfy Discord registration rules', () => {
     'new-meeting', 'update-meeting', 'cancel-meeting', 'upcoming-meetings',
     'add-update-preset', 'meeting-presets', 'delete-preset',
     'add-team', 'remove-team-member', 'show-teams',
-    'calendar', 'recording', 'start-recording', 'stop-recording', 'set-timezone',
+    'calendar', 'recording', 'start-recording', 'stop-recording', 'set-timezone', 'help',
   ]);
   const seen = new Set();
   for (const c of COMMANDS) {
@@ -119,4 +120,18 @@ test('new-meeting: only name and date are required, so a saved time can be reuse
   const create = byName('new-meeting').options;
   assert.deepEqual(create.filter((o) => o.required).map((o) => o.name), ['name', 'date']);
   assert.equal(create.find((o) => o.name === 'name').autocomplete, true);
+});
+
+test('/help lists every command and fits in one Discord message', () => {
+  assert.deepEqual(byName('help').options ?? [], []);
+  const everyone = helpText();
+  const admin = helpText({ admin: true });
+  for (const text of [everyone, admin]) assert.ok(text.length <= 2000, `help is ${text.length} characters`);
+  for (const c of COMMANDS) {
+    if (c.name === 'help' || c.name === 'recording') continue;
+    assert.match(everyone, new RegExp('`/' + c.name + '`'), c.name);
+  }
+  // /recording is admin-only, so only admins see it in /help
+  for (const sub of byName('recording').options) assert.match(admin, new RegExp('`/recording ' + sub.name + '`'), sub.name);
+  assert.doesNotMatch(everyone, /\/recording /);
 });

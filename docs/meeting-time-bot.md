@@ -14,6 +14,8 @@ Discord slash commands that post meeting times (as Discord timestamps, so everyo
 /add-update-preset  name:Team Sync  [time:3pm] [channel] [location] [reminder] [timezone] [repeat] [ping]
 /meeting-presets
 /delete-preset name:Team Sync
+
+/help                                            (what each command does; admins also see /recording)
 ```
 
 **Presets and reuse.** Save a meeting's settings once with `/add-update-preset`, then run `/new-meeting name:Team Sync date:2026-11-27`: when `name` matches a saved preset, its settings (time, location, reminder, pings, duration, team, channel, repeat) are reused, and anything you add (a different `time`, `location`, `reminder`, and so on) applies to that one meeting only. If there is no preset with that name, `create` reuses the latest past meeting with that name, at the same local time. The private confirmation always says when saved settings were used; add `reuse:false` to ignore them and start from scratch. A brand-new name needs a `time`, as before. Running `/add-update-preset` on an existing name changes only the options you pass (`time:none` or `location:none` clears them).
@@ -30,6 +32,7 @@ Behaviour worth knowing:
 
 - **Timezones.** Discord never tells a bot a user's timezone, so each person runs `/set-timezone` once, or passes `timezone` on a command. Daylight-saving edge cases are handled: a time that does not exist (spring forward) is rejected, and one that happens twice (fall back) uses the first occurrence and says so.
 - **Date input.** `YYYY-MM-DD`, `today`, or `tomorrow`. Time: `15:00` or `3pm`.
+- **Who can update.** Anyone in the server can move a meeting (`date`, `time`, `timezone`, `apply_to`), even one they did not create; the public "Meeting updated" notice then says who changed it (without pinging them). Every other option needs the meeting's creator or someone with Manage Server. On a meeting synced to Google Calendar, the move is sent through the calendar owner's account as usual.
 - **Update.** Only the options you pass change. `time` alone keeps the date, `date` alone keeps the time. `location: none` clears the location. Reminders already sent are never re-sent after an edit. A `timezone`-only update keeps the same instant and changes how repeats are anchored.
 - **Moving one meeting of a series: `apply_to`** (on `/update-meeting`, with a new `date` or `time`; since 2026-11-29,
   migration 0023).

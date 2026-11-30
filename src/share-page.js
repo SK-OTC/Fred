@@ -1,7 +1,8 @@
 // The read-only web page behind a share link, and the strict headers every response from /t/ carries.
 // Security rules for this file:
 //  * Every piece of text that came from speech, a Discord name, a language model or a reader is HTML-escaped first.
-//  * The page has no images and no links. Its only forms post back to the same address (CSP form-action 'self'). The one
+//  * The page's only image is the Fred logo (an inline data: image, also the tab icon) and its only link is the logo's, to the
+//    home page. Its only forms post back to the same address (CSP form-action 'self'). The one
 //    scripts (src/chat-script.js on the reader page when questions are on, src/editor-script.js on /admin) are allowed by their
 //    hashes alone, and without them every page still works (plain forms).
 //  * The transcript itself is never put on the page: readers get the summary and can ask questions about the meeting.
@@ -18,6 +19,7 @@
 import { CHAT_SCRIPT, CHAT_SCRIPT_HASH } from './chat-script.js';
 import { EDITOR_SCRIPT, EDITOR_SCRIPT_HASH } from './editor-script.js';
 import { localParts, safeTimeZone } from './time.js';
+import { FRED_LOGO } from './fred-logo.js';
 
 export const SECURITY_HEADERS = {
   'Content-Type': 'text/html; charset=utf-8',
@@ -28,7 +30,8 @@ export const SECURITY_HEADERS = {
   'X-Frame-Options': 'DENY',
   // Scripts only by hash (chat-script.js and editor-script.js); fetch only to this same address (answers and saves are fetched
   // without a reload).
-  'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; script-src '${CHAT_SCRIPT_HASH}' '${EDITOR_SCRIPT_HASH}'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+  // Images only from data: addresses (the Fred logo, src/fred-logo.js): nothing can be loaded from another site.
+  'Content-Security-Policy': `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src '${CHAT_SCRIPT_HASH}' '${EDITOR_SCRIPT_HASH}'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Resource-Policy': 'same-origin',
@@ -164,7 +167,8 @@ const CSS = `
 html,body{margin:0}
 body{background:var(--bg);color:var(--text);font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
 .top{position:sticky;top:0;z-index:20;height:50px;display:flex;align-items:center;padding:0 16px;background:var(--bg);border-bottom:1px solid var(--line)}
-.brand{font-size:1.15rem;font-weight:650;letter-spacing:-.01em;color:var(--title);text-decoration:none}
+.brand{display:inline-flex;align-items:center;gap:.55rem;font-size:1.15rem;font-weight:650;letter-spacing:-.01em;color:var(--title);text-decoration:none}
+.logo{width:28px;height:28px;border-radius:8px;object-fit:cover;flex:none}
 .brand:hover,.brand:focus-visible{text-decoration:underline}
 .layout{display:grid;grid-template-columns:minmax(0,1fr) 383px;min-height:calc(100vh - 50px)}
 .layout.solo{grid-template-columns:minmax(0,1fr)}
@@ -280,10 +284,14 @@ export function shell(title, bodyHtml, { indexable = false } = {}) {
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
     (indexable ? '' : '<meta name="robots" content="noindex,nofollow,noarchive">') + '<meta name="referrer" content="no-referrer">' +
     '<meta name="color-scheme" content="dark">' +
-    `<title>${esc(title)}</title><style>${CSS}</style></head><body>` +
-    `<header class="top"><a class="brand" href="/">VC Bot</a></header>${bodyHtml}</body></html>`
+    `${ICON_LINK}<title>${esc(title)}</title><style>${CSS}</style></head><body>` +
+    `<header class="top">${BRAND}</header>${bodyHtml}</body></html>`
   );
 }
+
+/** The top bar's logo and name (the only link every page has, to the home page) and the browser-tab icon: both are Fred. */
+export const BRAND = `<a class="brand" href="/"><img class="logo" src="${FRED_LOGO}" alt="" width="28" height="28">Fred</a>`;
+export const ICON_LINK = `<link rel="icon" href="${FRED_LOGO}">`;
 
 /** The same page for a wrong, expired, revoked or malformed link, so nobody can tell which it was. */
 export function notFoundPage() {

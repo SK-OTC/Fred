@@ -42,7 +42,7 @@ export function homePage(status) {
 
   const body =
     '<div class="layout solo"><main class="note"><div class="article">' +
-    '<h1>VC Bot</h1>' +
+    '<h1>Fred</h1>' +
     `<div class="chips">${chips}</div>` +
     '<h2><span class="hash" aria-hidden="true">#</span>Status</h2>' +
     '<ul class="status">' +
@@ -63,5 +63,5 @@ export function homePage(status) {
     '<p>Everything is done with slash commands in Discord: type <code>/</code> in your server to see them. For example <code>/new-meeting</code>, <code>/upcoming-meetings</code>, <code>/start-recording</code> and <code>/stop-recording</code>.</p>' +
     '<p class="fine"><a href="/privacy">Privacy policy</a></p>' +
     '</div></main></div>';
-  return shell('VC Bot', body);
+  return shell('Fred', body);
 }

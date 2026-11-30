@@ -207,10 +207,23 @@ test('update: validation and permissions', async () => {
   assert.match((await t.run(slash('update', { name: 'Team Sync', new_name: 'other' }))).data.content, /already a meeting called/);
   assert.match((await t.run(slash('update', { name: 'Team Sync', date: '2026-11-01' }))).data.content, /in the past/);
 
-  // a different user without permissions
-  const denied = await t.run(slash('update', { name: 'Team Sync', time: '5pm' }, { user: 'u2' }));
-  assert.match(denied.data.content, /Only the person who created/);
+  // a different user without permissions can't change anything but the date or time (and is told which options were refused)
+  const denied = await t.run(slash('update', { name: 'Team Sync', time: '5pm', location: 'Room 9' }, { user: 'u2' }));
+  assert.match(denied.data.content, /Anyone can move this meeting's `date` or `time`, but only the person who created it.*`location`/);
+  assert.doesNotMatch(denied.data.content, /`time`\.$/);
   assert.equal(t.db.sql('SELECT start_at FROM meetings WHERE id = 1')[0].start_at, CHI_3PM_NOV20);
+  assert.match((await t.run(slash('update', { name: 'Team Sync', reminder: '5m' }, { user: 'u2' }))).data.content, /can change `reminder`/);
+
+  // ...but anyone can move it, and the public notice says who did (without pinging them)
+  t.discord.posts.length = 0;
+  const moved = await t.run(slash('update', { name: 'Team Sync', time: '5pm' }, { user: 'u2' }));
+  assert.match(moved.data.content, /Meeting updated/);
+  assert.equal(t.db.sql('SELECT start_at FROM meetings WHERE id = 1')[0].start_at, CHI_3PM_NOV20 + 2 * 3600);
+  assert.match(t.discord.posts.at(-1).content, /Changed by <@u2>/);
+  assert.deepEqual(t.discord.posts.at(-1).allowedMentions, { parse: [] });
+  // the creator's own changes don't say who made them
+  await t.run(slash('update', { name: 'Team Sync', time: '3pm' }));
+  assert.doesNotMatch(t.discord.posts.at(-1).content, /Changed by/);
 
   // Manage Server (0x20) and Administrator (0x8) are allowed
   const mod = await t.run(slash('update', { name: 'Team Sync', location: 'Room 1' }, { user: 'u2', perms: String(0x20) }));
@@ -639,4 +652,17 @@ test('a meeting scheduled from a saved preset pings the preset\'s roles too', as
   const post = t.discord.posts.at(-1);
   assert.ok(post.content.startsWith('<@&r7> **New meeting: Standup**'));
   assert.deepEqual(post.allowedMentions, { parse: [], roles: ['r7'] });
+});
+
+test('/help answers privately, and shows the admin commands only to admins', async () => {
+  const t = setup();
+  const help = (perms) => t.run({ type: 2, guild_id: 'g1', channel_id: 'c1', member: { user: { id: 'u2' }, permissions: perms }, data: { name: 'help' } });
+  const member = await help('0');
+  assert.equal(isEphemeral(member), true);
+  assert.match(member.data.content, /`\/new-meeting`/);
+  assert.match(member.data.content, /Anyone can move its date or time/);
+  assert.doesNotMatch(member.data.content, /\/recording /);
+  const admin = await help(String(0x20));
+  assert.match(admin.data.content, /`\/recording setup`/);
+  assert.equal(t.discord.posts.length, 0, 'nothing is posted in the channel');
 });

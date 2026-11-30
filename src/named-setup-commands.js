@@ -113,7 +113,7 @@ export async function planRecordingSetup(ctx, { location, requested, typed = fal
       settings: await getTranscriptSettings(db, guildId),
       session: { setup_name: r.setupName, start_channel_id: channelId, private_channel_id: r.privateChannelId, summary_channel_id: r.summaryChannelId, link_channel_id: r.linkChannelId, audio_channel_id: r.audioChannelId },
     });
-    lines.push(`Recording: starts automatically in <#${link.channelId}> at the meeting time, with the **${plainName(setup.name)}** recording setup (${routeSummary(route)}).`);
+    lines.push(`Recording: starts automatically in <#${link.channelId}> two minutes before the meeting time, with the **${plainName(setup.name)}** recording setup (${routeSummary(route)}).`);
   }
   return { ok: true, store, lines };
 }

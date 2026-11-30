@@ -1,55 +1,36 @@
-// The one Discord message that holds the summary and the link to the full summary on the Worker's web page.
+// The one Discord message that points to the summary: the meeting's title, its date, and the link to the full summary and Q&A on
+// the Worker's web page. The summary itself is NOT in the message (the owner, 2026-11-30): it is read on the page.
 //
-// Discord's Create Message "content" is "up to 2000 characters" (https://docs.discord.com/developers/resources/message).
-// The page on the Worker always has the FULL summary. Only the copy in this message is shortened, and only when it does not
-// fit: the shortened summary ends with an ellipsis, and the link after it is always complete (it is a hyperlink, so only its
-// short text shows, and the <...> around the address stops Discord from adding a preview card). Lengths are counted with JavaScript's string length, which is never
-// less than the number of characters Discord counts, so staying under the limit here keeps the message under it there too.
-export const DISCORD_CONTENT_LIMIT = 2000;
+// The link is a hyperlink, so only its short text shows, and the <...> around the address stops Discord from adding a preview card.
+// Dates are Discord timestamps (<t:...>), so every reader sees them in their own time zone.
+import { splitTitle, plainTitle } from '../src/share-page.js';
 
 /** The link lines that end the message. `expiresAt` is a unix time in seconds (shown as a Discord date), or null. */
 export function linkBlock(url, expiresAt = null) {
   const until = expiresAt ? ` until <t:${Math.trunc(expiresAt)}:D>` : '';
-  return `\n\n🔗 [Full summary and Q&A](<${url}>)\nAnyone with the link can open and edit it${until}.`;
+  return `🔗 [Full summary and Q&A](<${url}>)\nAnyone with the link can open and edit it${until}.`;
 }
-
-/** At most `max` characters of `text`, never cutting a character (surrogate pair) in half. */
-function hardCut(text, max) {
-  let out = '';
-  for (const ch of text) {
-    if (out.length + ch.length > max) break;
-    out += ch;
-  }
-  return out;
-}
-
-const HEADING = /^\s*\*\*[^*]+\*\*:?\s*$/;
 
 /**
- * summary + link block in one message of at most `limit` characters. A summary that fits is kept whole, with no ellipsis.
- * One that does not fit is cut at a line boundary (never in the middle of a line unless the first line alone is too long),
- * a heading left alone at the end is dropped, and "…" marks the cut.
+ * The meeting's title: the summary's own first line (the model writes a short topic title there, and the web page shows the same
+ * one), else "<voice channel> meeting", else "Meeting summary". Discord's bold/italic marks are removed so it can be bolded here.
  */
-export function composeSummaryMessage({ summary, url, expiresAt = null, limit = DISCORD_CONTENT_LIMIT }) {
-  const suffix = linkBlock(url, expiresAt);
-  const text = String(summary ?? '').trim();
-  if (!text) return suffix.trimStart();
-  if (text.length + suffix.length <= limit) return text + suffix;
+export function messageTitle(summary, meetingName = '') {
+  const { title } = splitTitle(summary ?? '');
+  const fromSummary = title ? plainTitle(title) : '';
+  if (fromSummary) return fromSummary;
+  const name = plainTitle(meetingName);
+  return name ? `${name} meeting` : 'Meeting summary';
+}
 
-  const budget = limit - suffix.length - 2; // room for "\n…"
-  if (budget < 1) return suffix.trimStart(); // absurdly small limit: the link matters more than the summary
-
-  const lines = text.split('\n');
-  const kept = [];
-  let used = 0;
-  for (const line of lines) {
-    const add = (kept.length ? 1 : 0) + line.length;
-    if (used + add > budget) break;
-    kept.push(line);
-    used += add;
-  }
-  while (kept.length > 1 && (HEADING.test(kept[kept.length - 1]) || !kept[kept.length - 1].trim())) kept.pop();
-  let shown = kept.join('\n').replace(/\s+$/, '');
-  if (!shown || (kept.length === 1 && HEADING.test(shown))) shown = hardCut(lines[0], budget).replace(/\s+$/, '');
-  return `${shown}\n…${suffix}`;
+/**
+ * The message: **title**, the date (with the start time) and the link. `note` (a short fixed sentence, such as why there is no
+ * summary) goes between the date and the link. `startedAt` is anything `new Date()` takes (the recorder passes milliseconds).
+ */
+export function composeSummaryMessage({ summary, meetingName = '', startedAt, url, expiresAt = null, note = null }) {
+  const lines = [`**${messageTitle(summary, meetingName)}**`];
+  const sec = Math.trunc(new Date(startedAt).getTime() / 1000);
+  if (Number.isFinite(sec) && sec > 0) lines.push(`📅 <t:${sec}:f>`);
+  if (note) lines.push(note);
+  return `${lines.join('\n')}\n${linkBlock(url, expiresAt)}`;
 }
