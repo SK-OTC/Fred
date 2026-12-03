@@ -316,15 +316,15 @@ test('dispatcher: not configured without a token, a valid owner/repo or a sane b
   assert.equal(createRecorderDispatcher({ token: 't', repo: 'not a repo' }), null);
   assert.equal(createRecorderDispatcher({ token: 't', repo: 'a/b/../c' }), null);
   assert.equal(createRecorderDispatcher({ token: 't', repo: 'a/b', ref: 'main; rm -rf' }), null);
-  assert.ok(createRecorderDispatcher({ token: 't', repo: 'SK-OTC/VC-bot' }));
+  assert.ok(createRecorderDispatcher({ token: 't', repo: 'SK-OTC/Fred' }));
 });
 
 test('dispatcher: sends the exact workflow_dispatch request GitHub expects', async () => {
   let seen;
   const fetchImpl = async (url, init) => { seen = { url, init }; return new Response(null, { status: 204 }); };
-  const d = createRecorderDispatcher({ token: 'ghp_secret', repo: 'SK-OTC/VC-bot', ref: 'main', fetchImpl });
+  const d = createRecorderDispatcher({ token: 'ghp_secret', repo: 'SK-OTC/Fred', ref: 'main', fetchImpl });
   assert.deepEqual(await d.dispatch({ channel_id: VC1, session_id: 'abc123def456', max_minutes: '' }), { ok: true });
-  assert.equal(seen.url, 'https://api.github.com/repos/SK-OTC/VC-bot/actions/workflows/record.yml/dispatches');
+  assert.equal(seen.url, 'https://api.github.com/repos/SK-OTC/Fred/actions/workflows/record.yml/dispatches');
   assert.equal(seen.init.method, 'POST');
   assert.equal(seen.init.headers.Authorization, 'Bearer ghp_secret');
   assert.ok(seen.init.headers['User-Agent']); // GitHub rejects requests without one
@@ -362,7 +362,7 @@ test('getVoiceChannelOf: in a channel, in none (404), and errors', async () => {
 // ---------- wiring in the Worker entry point ----------
 
 test('worker: without GITHUB_DISPATCH_TOKEN the commands exist but say recording is not set up', async () => {
-  const t = setup({ recorder: createRecorderDispatcher({ token: '', repo: 'SK-OTC/VC-bot' }) });
+  const t = setup({ recorder: createRecorderDispatcher({ token: '', repo: 'SK-OTC/Fred' }) });
   assert.match((await t.run(slash('start-recording'))).data.content, /not set up/);
 });
 

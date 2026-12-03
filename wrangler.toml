@@ -33,7 +33,7 @@ DISCORD_API_BASE = "https://discord.com/api/v10"
 # Do not also add any of these as a [vars] entry: a secret and a var with the same name make the deploy fail.
 # /start-recording runs the recorder workflow in this repository. The token is a secret:
 #   npx wrangler secret put GITHUB_DISPATCH_TOKEN   (fine-grained token, this repo only, "Actions: Read and write")
-GITHUB_REPO = "SK-OTC/VC-bot"
+GITHUB_REPO = "SK-OTC/Fred"
 GITHUB_REF = "main"
 # Every saved transcript gets a private web link (https://<this worker>/t/<token>) that works for this many days.
 # 0 turns the automatic links off.
