@@ -127,11 +127,3 @@ export async function semanticHits(env, transcriptId, question, nowSec = Math.fl
     return [];
   }
 }
-
-/** Removes a transcript's vectors (for example when the transcript is deleted). Returns how many ids were asked to go. */
-export async function deleteEmbeddings(env, transcriptId, chunkCount) {
-  if (typeof env?.VECTORIZE?.deleteByIds !== 'function') return 0;
-  const ids = Array.from({ length: chunkCount }, (_, seq) => `${transcriptId}:${seq}`);
-  for (let i = 0; i < ids.length; i += 500) await env.VECTORIZE.deleteByIds(ids.slice(i, i + 500));
-  return ids.length;
-}

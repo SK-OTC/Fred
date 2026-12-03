@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import worker from '../src/index.js';
 import { createTestDb } from './helpers/d1.js';
 import { joinContext, rrf, selectContext } from '../src/ask.js';
-import { DEFAULT_EMBEDDING_MODEL, deleteEmbeddings, embedIfDue, embedTranscript, embeddingEnabled, semanticHits } from '../src/semantic.js';
+import { DEFAULT_EMBEDDING_MODEL, embedIfDue, embedTranscript, embeddingEnabled, semanticHits } from '../src/semantic.js';
 
 const NOW = Math.floor(Date.UTC(2026, 10, 19, 12, 0, 0) / 1000);
 const SECRET = 'test-shared-secret-value';
@@ -54,7 +54,6 @@ function fakeVectorize() {
     store,
     upserts: [],
     queries: [],
-    deletes: [],
     failQuery: false,
     extraMatches: [],
     async upsert(vectors) {
@@ -71,10 +70,6 @@ function fakeVectorize() {
       const ns = store.get(options.namespace) ?? new Map();
       const matches = [...ns].map(([id, { values }]) => ({ id, score: cosine(vector, values) })).filter((m) => m.score > 0).sort((a, b) => b.score - a.score).slice(0, options.topK);
       return { matches: [...matches, ...this.extraMatches], count: matches.length };
-    },
-    async deleteByIds(ids) {
-      this.deletes.push(ids);
-      for (const ns of store.values()) for (const id of ids) ns.delete(id);
     },
   };
 }
@@ -271,14 +266,9 @@ test('a failed indexing is retried by a question, but not more than once every 1
   assert.equal(racing.ai.calls.length - callsBefore, 2); // one indexing = two batches, not four
 });
 
-test('embedTranscript: unknown transcript and the delete helper', async () => {
+test('embedTranscript: unknown transcript', async () => {
   const t = setup();
   assert.deepEqual(await embedTranscript(t.env, 'nosuch', NOW), { ok: false });
-  await t.upload();
-  const n = chunkCount(t.db, 'abc234');
-  assert.equal(await deleteEmbeddings(t.env, 'abc234', n), n);
-  assert.equal(t.vec.store.get('abc234').size, 0);
-  assert.equal(await deleteEmbeddings({}, 'abc234', n), 0);
 });
 
 // ---------- hybrid retrieval ----------

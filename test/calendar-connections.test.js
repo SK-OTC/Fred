@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { checkKey, decryptSecret, encryptSecret, TokenCryptoError } from '../src/token-crypto.js';
+import { decryptSecret, describeKeyProblem, encryptSecret, TokenCryptoError } from '../src/token-crypto.js';
 import { getConnection, markDisconnected, readRefreshToken, recordRefresh, saveRefreshToken } from '../src/calendar-connections.js';
 import { createTestDb } from './helpers/d1.js';
 
@@ -69,12 +69,12 @@ test('decryption fails (with a fixed message) for the wrong key, the wrong owner
 test('a missing or malformed TOKEN_ENC_KEY is refused without echoing it', async () => {
   const bad = ['', undefined, 'not base64 !!', randomBytes(16).toString('base64'), randomBytes(33).toString('base64')];
   for (const k of bad) {
-    const problem = await checkKey(k);
+    const problem = describeKeyProblem(k);
     assert.ok(problem, `expected a problem for ${String(k).slice(0, 10)}`);
     if (k) assert.ok(!problem.includes(String(k)));
     await assert.rejects(encryptSecret(k, TOKEN, 'u1'), TokenCryptoError);
   }
-  assert.equal(await checkKey(newKey()), null);
+  assert.equal(describeKeyProblem(newKey()), null);
 });
 
 test('an already-connected PM is refused and their stored token is left exactly as it was', async () => {

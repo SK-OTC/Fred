@@ -218,11 +218,6 @@ export async function clearSummaryEdit(db, transcriptId) {
   await db.prepare('UPDATE transcripts SET summary_edited = NULL, summary_edited_at = NULL, summary_version = summary_version + 1 WHERE id = ?').bind(transcriptId).run();
 }
 
-export async function deleteRecordingSetup(db, voiceChannelId, guildId) {
-  const r = await db.prepare('DELETE FROM recording_setups WHERE voice_channel_id = ? AND guild_id = ?').bind(voiceChannelId, guildId).run();
-  return (r.meta?.changes ?? 0) > 0;
-}
-
 export async function transcriptIdExists(db, id) {
   return (await db.prepare('SELECT 1 AS x FROM transcripts WHERE id = ?').bind(id).first()) !== null;
 }

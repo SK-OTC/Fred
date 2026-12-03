@@ -76,16 +76,3 @@ export class AlignedTrack {
     this.#closeWriter();
   }
 }
-
-/** Seconds during which two or more speakers were audible at the same time. */
-export function overlapSeconds(tracks) {
-  if (tracks.length < 2) return 0;
-  const n = Math.min(...tracks.map((t) => t.active.length));
-  let slots = 0;
-  for (let i = 0; i < n; i++) {
-    let c = 0;
-    for (const t of tracks) c += t.active[i];
-    if (c >= 2) slots++;
-  }
-  return (slots * FRAME_MS) / 1000;
-}

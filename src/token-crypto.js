@@ -49,11 +49,6 @@ export function describeKeyProblem(keyBase64) {
   return parseKey(keyBase64).problem ?? null;
 }
 
-/** Same check as describeKeyProblem (kept async for callers that already await it). */
-export async function checkKey(keyBase64) {
-  return describeKeyProblem(keyBase64);
-}
-
 async function importKey(keyBase64, usage) {
   const { raw, problem } = parseKey(keyBase64);
   if (problem) throw new TokenCryptoError(problem);

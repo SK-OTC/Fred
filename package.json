@@ -13,7 +13,6 @@
     "db:migrate:remote": "wrangler d1 migrations apply vc-bot --remote",
     "register": "node scripts/register-commands.mjs",
     "smoke": "node scripts/smoke.mjs",
-    "record": "node --env-file=.env feasibility/record-test.mjs",
     "transcribe": "node scripts/transcribe.mjs",
     "record-meeting": "node recorder/record.mjs"
   },
