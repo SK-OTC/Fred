@@ -1,4 +1,4 @@
-# Meeting bot: scheduling, recording, transcripts and summaries
+# Fred's Skills: scheduling, recording, transcripts and summaries
 
 One Discord bot in two halves that share one bot application:
 
