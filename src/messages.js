@@ -2,13 +2,34 @@
 // them in their own timezone.
 import { hyperlink } from './discord-links.js';
 import { discordTimestamp as ts, formatLocal } from './time.js';
-import { repeatLabel } from './repeat.js';
+import { DEFAULT_REPEAT_FOR, lastOccurrence, repeatForLabel, repeatLabel } from './repeat.js';
 
 // A meeting or preset can ping several roles; role_id holds their ids separated by commas.
 export const roleIds = (m) => (m.role_id ? String(m.role_id).split(',').filter(Boolean) : []);
 export const formatRoles = (m) => roleIds(m).map((id) => `<@&${id}>`).join(' ');
 const roleMention = (m) => (roleIds(m).length ? `${formatRoles(m)} ` : '');
 const whereLine = (m) => (m.location ? `\nWhere: ${m.location}` : '');
+
+/**
+ * A meeting's repeat with its end: "weekly, last meeting <date>" (a Discord timestamp, so each reader sees their own date), or
+ * "weekly, no end date" for a series made before repeats had an end. '' for a one-off meeting.
+ */
+export function meetingRepeatText(m) {
+  const label = repeatLabel(m.repeat);
+  if (!label) return '';
+  const regular = m.regular_start_at ?? m.start_at;
+  const found = lastOccurrence(regular, m.repeat, m.timezone, m.repeat_until);
+  if (found === null) return `${label}, no end date`;
+  // The next meeting is the last one: shown at its own time, which differs when it was moved on its own (apply_to:next).
+  const last = found === regular ? m.start_at : found;
+  return `${label}, last meeting ${ts(last, 'D')}`;
+}
+
+/** A preset's repeat with its length: "weekly for 1 month". '' when it does not repeat. */
+export function presetRepeatText(p) {
+  const label = repeatLabel(p.repeat);
+  return label ? `${label} for ${repeatForLabel(p.repeat_for) ?? repeatForLabel(DEFAULT_REPEAT_FOR)}` : '';
+}
 
 /** 90 -> "1 h 30 min", 120 -> "2 h", 15 -> "15 min". */
 export function formatReminder(minutes) {
@@ -35,7 +56,7 @@ export function confirmationText(m, { header = 'Meeting scheduled', extraLines =
   if (m.location) lines.push(`Where: ${m.location}`);
   lines.push(`Duration: ${formatReminder(m.duration_min ?? 60)}`);
   lines.push(reminderLine(m.reminder_minutes));
-  if (repeatLabel(m.repeat)) lines.push(`Repeats: ${repeatLabel(m.repeat)}`);
+  if (meetingRepeatText(m)) lines.push(`Repeats: ${meetingRepeatText(m)}`);
   if (m.role_id) lines.push(`Pings: ${formatRoles(m)}`);
   lines.push(`Channel: <#${m.channel_id}>`);
   lines.push(...extraLines);
@@ -59,7 +80,7 @@ export function presetText(p, { header = 'Preset', teamName = null } = {}) {
   lines.push(p.default_time ? `Usual time: ${p.default_time}` : 'Usual time: not set (give a time when scheduling)');
   if (p.location) lines.push(`Where: ${p.location}`);
   lines.push(reminderLine(p.reminder_minutes));
-  if (repeatLabel(p.repeat)) lines.push(`Repeats: ${repeatLabel(p.repeat)}`);
+  if (presetRepeatText(p)) lines.push(`Repeats: ${presetRepeatText(p)}`);
   if (p.role_id) lines.push(`Pings: ${formatRoles(p)}`);
   lines.push(`Channel: ${p.channel_id ? `<#${p.channel_id}>` : 'wherever you schedule it'}`);
   lines.push(`Duration: ${p.duration_min ? formatReminder(p.duration_min) : '1 h (default)'}`);

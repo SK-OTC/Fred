@@ -13,8 +13,10 @@ const scheduleOptions = {
   channel: opt(T.CHANNEL, 'channel', 'Where reminders are posted (default: this channel)', {
     channel_types: CHANNEL_TYPES,
   }),
-  location: opt(T.STRING, 'location', 'Voice channel, link, or place (on update: "none" clears it)', {
+  // Autocomplete suggests the server's voice channels (as links, so the meeting records by itself); any other text still works.
+  location: opt(T.STRING, 'location', 'Pick a voice channel, or type a link or place (on update: "none" clears it)', {
     max_length: 200,
+    autocomplete: true,
   }),
   reminder: opt(T.STRING, 'reminder', 'How long before to remind: 2h, 1h30min, 15min (plain number = hours, 0 = none)', {
     max_length: 20,
@@ -26,14 +28,32 @@ const scheduleOptions = {
     max_length: 20,
   }),
   team: opt(T.STRING, 'team', 'Guest team to invite to the Google Calendar event, or "none"', { autocomplete: true }),
-  calendar: opt(T.BOOLEAN, 'calendar', 'Add this meeting to your Google Calendar (default: yes, if connected)'),
-  meet: opt(T.BOOLEAN, 'meet', 'Create a Google Meet link for the calendar event (default: yes)'),
+  // One choice for both: a Meet link only exists on a calendar event. The handlers turn it back into calendar + meet
+  // (see calendarChoice in commands.js).
+  calendar: opt(T.STRING, 'calendar', 'Google Calendar event and Meet link (default: both, if your calendar is connected)', {
+    choices: [
+      { name: 'Add to Google Calendar with a Meet link', value: 'meet' },
+      { name: 'Add to Google Calendar, no Meet link', value: 'no_meet' },
+      { name: "Don't add to Google Calendar", value: 'off' },
+    ],
+  }),
   repeat: opt(T.STRING, 'repeat', 'Repeat at the same local time?', {
     choices: [
       { name: 'No (one-off)', value: 'none' },
       { name: 'Daily', value: 'daily' },
       { name: 'Weekdays (Mon-Fri)', value: 'weekdays' },
       { name: 'Weekly', value: 'weekly' },
+    ],
+  }),
+  // The values are the keys of REPEAT_FOR in repeat.js (a test keeps the two the same).
+  repeat_for: opt(T.STRING, 'repeat_for', 'How long it repeats: default 1 month, max 1 year (on update: from the next meeting)', {
+    choices: [
+      { name: '2 weeks', value: '2w' },
+      { name: '1 month', value: '1m' },
+      { name: '2 months', value: '2m' },
+      { name: '3 months', value: '3m' },
+      { name: '6 months', value: '6m' },
+      { name: '1 year', value: '1y' },
     ],
   }),
   ping: opt(T.ROLE, 'ping', 'Role to mention when the meeting is scheduled, at the reminder and at the start'),
@@ -46,7 +66,7 @@ const scheduleOptions = {
 
 // Discord's role picker takes one role per option, so extra roles get their own options.
 // Passing any of these replaces the whole set of roles to ping.
-export const PING_OPTION_NAMES = ['ping', 'ping_2', 'ping_3', 'ping_4', 'ping_5'];
+export const PING_OPTION_NAMES = ['ping', 'ping_2', 'ping_3', 'ping_4'];
 const pingOptions = PING_OPTION_NAMES.map((name, i) =>
   i === 0 ? scheduleOptions.ping : opt(T.ROLE, name, 'Another role to mention (same times as the first role)'),
 );
@@ -75,13 +95,12 @@ export const COMMANDS = [
       scheduleOptions.reminder,
       scheduleOptions.timezone,
       scheduleOptions.repeat,
+      scheduleOptions.repeat_for,
       ...pingOptions,
       scheduleOptions.duration,
       scheduleOptions.team,
       scheduleOptions.calendar,
-      scheduleOptions.meet,
       scheduleOptions.recording_setup,
-      opt(T.BOOLEAN, 'reuse', 'Reuse the settings of a saved preset or past meeting with this name (default: yes)'),
     ],
   },
   {
@@ -104,11 +123,11 @@ export const COMMANDS = [
       scheduleOptions.reminder,
       scheduleOptions.timezone,
       scheduleOptions.repeat,
+      scheduleOptions.repeat_for,
       ...pingOptions,
       scheduleOptions.duration,
       scheduleOptions.team,
       scheduleOptions.calendar,
-      scheduleOptions.meet,
       scheduleOptions.recording_setup,
     ],
   },
@@ -143,11 +162,11 @@ export const COMMANDS = [
       scheduleOptions.reminder,
       scheduleOptions.timezone,
       scheduleOptions.repeat,
+      scheduleOptions.repeat_for,
       ...pingOptions,
       scheduleOptions.duration,
       scheduleOptions.team,
       scheduleOptions.calendar,
-      scheduleOptions.meet,
       scheduleOptions.recording_setup,
     ],
   },

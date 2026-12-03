@@ -51,7 +51,7 @@ export function createTestDb() {
 }
 
 /** Fake Discord client that records posts and returns scripted results. */
-export function createFakeDiscord(script = [], { voice = {}, channels = {} } = {}) {
+export function createFakeDiscord(script = [], { voice = {}, channels = {}, roles = null } = {}) {
   const posts = [];
   const followups = [];
   const edits = [];
@@ -88,6 +88,25 @@ export function createFakeDiscord(script = [], { voice = {}, channels = {} } = {
     async getVoiceChannelOf(guildId, userId) {
       if (voice[userId] === 'error') return { ok: false, error: 'HTTP 500' };
       return { ok: true, channelId: voice[userId] ?? null };
+    },
+    /**
+     * The voice channels (type 2) listed in `channels` for this server, in the order given. A channel's `overwrites` are used as
+     * given; otherwise `private: true` stands for the usual private channel (@everyone denied View Channel).
+     */
+    async listVoiceChannels(guildId) {
+      const list = Object.entries(channels)
+        .filter(([, c]) => c.type === 2 && (c.guildId ?? guildId) === guildId)
+        .map(([id, c]) => ({
+          id,
+          name: c.name ?? 'chan',
+          overwrites: c.overwrites ?? (c.private ? [{ id: guildId, type: 0, allow: '0', deny: String(1 << 10) }] : []),
+        }));
+      return { ok: true, channels: list };
+    },
+    /** `roles` as given, or by default just @everyone with View Channel. 'error' simulates a failed lookup. */
+    async listRoles(guildId) {
+      if (roles === 'error') return { ok: false, error: 'HTTP 500' };
+      return { ok: true, roles: roles ?? [{ id: guildId, permissions: String(1 << 10) }] };
     },
   };
 }

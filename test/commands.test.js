@@ -586,26 +586,133 @@ test('presets and past meetings with no roles schedule with no roles', async () 
   assert.equal(t.db.sql('SELECT role_id FROM meetings')[0].role_id, null);
 });
 
-test('create: reusing a saved name says so, and reuse:false starts from scratch', async () => {
+test('create: reusing a saved name says so; reuse is gone, so a new name is how to start from scratch', async () => {
   const t = setup();
   await t.run(setTz('America/Chicago'));
   await t.run(slash('preset-save', { name: 'Team Sync', time: '3pm', location: 'Voice Lounge', reminder: '30min' }));
 
   const reused = await t.run(slash('create', { name: 'Team Sync', date: '2026-11-20' }));
   assert.match(reused.data.content, /Used the saved settings from the preset \*\*Team Sync\*\*\./);
-  assert.match(reused.data.content, /Add `reuse:false` to start from scratch/);
+  assert.match(reused.data.content, /To start from scratch, use a new name/);
+  assert.doesNotMatch(reused.data.content, /reuse:false/);
   assert.match(reused.data.content, /Where: Voice Lounge/);
   assert.equal(t.db.sql('SELECT reminder_minutes FROM meetings')[0].reminder_minutes, 30);
   await t.run(slash('cancel', { name: 'Team Sync' }));
 
-  // reuse:false ignores the preset entirely: defaults, and the time is required
-  const needsTime = await t.run(slash('create', { name: 'Team Sync', date: '2026-11-20', reuse: false }));
-  assert.match(needsTime.data.content, /Give a time/);
-  const fresh = await t.run(slash('create', { name: 'Team Sync', date: '2026-11-20', time: '9am', reuse: false }));
-  assert.doesNotMatch(fresh.data.content, /Used the saved settings/);
-  assert.doesNotMatch(fresh.data.content, /Voice Lounge/);
+  // An old Discord client may still send reuse:false: it is ignored, the saved settings are used.
+  await t.run(slash('create', { name: 'Team Sync', date: '2026-11-20', reuse: false }));
   const m = t.db.sql("SELECT * FROM meetings WHERE status = 'active'")[0];
-  assert.deepEqual([m.location, m.reminder_minutes], [null, 15]);
+  assert.deepEqual([m.location, m.reminder_minutes], ['Voice Lounge', 30]);
+});
+
+test('create: a reused preset keeps all its saved roles, even a fifth saved before ping_5 was removed', async () => {
+  const t = setup();
+  await t.run(setTz('America/Chicago'));
+  await t.run(slash('preset-save', { name: 'All Hands', time: '3pm' }));
+  t.db.sql("UPDATE presets SET role_id = 'r1,r2,r3,r4,r5'");
+  await t.run(slash('create', { name: 'All Hands', date: '2026-11-20' }));
+  assert.equal(t.db.sql('SELECT role_id FROM meetings')[0].role_id, 'r1,r2,r3,r4,r5');
+});
+
+test('calendar is one choice: with Meet, without Meet, or off (and old true/false still work)', async () => {
+  const t = setup();
+  await t.run(setTz('America/Chicago'));
+  await t.run(slash('preset-save', { name: 'No Meet', time: '3pm', calendar: 'no_meet' }));
+  await t.run(slash('preset-save', { name: 'Off', time: '3pm', calendar: 'off' }));
+  await t.run(slash('preset-save', { name: 'With Meet', time: '3pm', calendar: 'no_meet' }));
+  await t.run(slash('preset-save', { name: 'With Meet', calendar: 'meet' }));
+  await t.run(slash('preset-save', { name: 'Old Client', time: '3pm', calendar: false }));
+  const rows = Object.fromEntries(t.db.sql('SELECT name, calendar, gcal_meet FROM presets').map((p) => [p.name, [p.calendar, p.gcal_meet]]));
+  assert.deepEqual(rows, { 'No Meet': [1, 0], Off: [0, 1], 'With Meet': [1, 1], 'Old Client': [0, 1] });
+
+  // No calendar connected here, so the meeting itself is not synced, but the Meet choice is stored for it.
+  await t.run(slash('create', { name: 'Fresh', date: '2026-11-20', time: '3pm', calendar: 'no_meet' }));
+  assert.equal(t.db.sql("SELECT gcal_meet FROM meetings WHERE name = 'Fresh'")[0].gcal_meet, 0);
+});
+
+test('location autocomplete: what you typed first, then the voice channels you can see as links, the one you are in on top', async () => {
+  const channels = {
+    v1: { type: 2, guildId: 'g1', name: 'General' },
+    v2: { type: 2, guildId: 'g1', name: 'Design Room' },
+    v3: { type: 2, guildId: 'g1', name: 'Leadership', private: true },
+    v4: { type: 2, guildId: 'g1', name: 'Secret Huddle', private: true },
+    t1: { type: 0, guildId: 'g1', name: 'general-chat' },
+  };
+  const db = createTestDb();
+  const discord = createFakeDiscord([], { channels, voice: { u1: 'v4' } });
+  const run = (interaction) => handleInteraction(interaction, { db, discord, nowSec: NOW });
+  const complete = (command, value) =>
+    run({ type: 4, guild_id: 'g1', member: { user: { id: 'u1' } }, data: { name: command, options: [{ name: 'name', type: 3, value: 'X' }, { name: 'location', type: 3, value, focused: true }] } });
+  const link = (id) => `https://discord.com/channels/g1/${id}`;
+
+  const all = await complete('new-meeting', '');
+  assert.deepEqual(all.data.choices, [
+    { name: "🔊 Secret Huddle (you're in it)", value: link('v4') },
+    { name: '🔊 General', value: link('v1') },
+    { name: '🔊 Design Room', value: link('v2') },
+  ], 'text channels and private voice channels you are not in (and cannot see) are left out');
+
+  const typed = await complete('update-meeting', 'gen');
+  assert.deepEqual(typed.data.choices, [{ name: 'gen (as typed)', value: 'gen' }, { name: '🔊 General', value: link('v1') }]);
+
+  const zoom = await complete('add-update-preset', 'https://zoom.us/j/123');
+  assert.deepEqual(zoom.data.choices, [{ name: 'https://zoom.us/j/123 (as typed)', value: 'https://zoom.us/j/123' }]);
+  assert.doesNotMatch(JSON.stringify([all, typed, zoom]), /Leadership/);
+});
+
+test('location autocomplete uses your roles: a staff-only channel shows for staff only; no roles read means only your own channel', async () => {
+  const VIEW = String(1 << 10);
+  const channels = {
+    v1: { type: 2, guildId: 'g1', name: 'Lobby' },
+    v2: { type: 2, guildId: 'g1', name: 'Staff Room', overwrites: [{ id: 'g1', type: 0, allow: '0', deny: VIEW }, { id: 'staff', type: 0, allow: VIEW, deny: '0' }] },
+  };
+  const ask = async ({ roles, memberRoles, voice = {} }) => {
+    const db = createTestDb();
+    const discord = createFakeDiscord([], { channels, roles, voice });
+    const r = await handleInteraction(
+      { type: 4, guild_id: 'g1', member: { user: { id: 'u1' }, roles: memberRoles }, data: { name: 'new-meeting', options: [{ name: 'location', type: 3, value: '', focused: true }] } },
+      { db, discord, nowSec: NOW },
+    );
+    return r.data.choices.map((c) => c.name);
+  };
+  const serverRoles = [{ id: 'g1', permissions: VIEW }, { id: 'staff', permissions: '0' }];
+  assert.deepEqual(await ask({ roles: serverRoles, memberRoles: ['staff'] }), ['🔊 Lobby', '🔊 Staff Room']);
+  assert.deepEqual(await ask({ roles: serverRoles, memberRoles: [] }), ['🔊 Lobby']);
+  // A server where @everyone cannot see anything and a Member role opens the lobby: the staff room still stays hidden.
+  const blind = [{ id: 'g1', permissions: '0' }, { id: 'member', permissions: VIEW }, { id: 'staff', permissions: '0' }];
+  assert.deepEqual(await ask({ roles: blind, memberRoles: ['member'] }), ['🔊 Lobby']);
+  assert.deepEqual(await ask({ roles: 'error', memberRoles: ['staff'] }), [], 'roles unreadable: nothing is guessed');
+  assert.deepEqual(await ask({ roles: 'error', memberRoles: [], voice: { u1: 'v2' } }), ["🔊 Staff Room (you're in it)"]);
+});
+
+test('location autocomplete never cuts an emoji in half to fit 100 characters', async () => {
+  const name = `${'a'.repeat(96)}🎧`;
+  const db = createTestDb();
+  const discord = createFakeDiscord([], { channels: { v1: { type: 2, guildId: 'g1', name } } });
+  const r = await handleInteraction(
+    { type: 4, guild_id: 'g1', member: { user: { id: 'u1' } }, data: { name: 'new-meeting', options: [{ name: 'location', type: 3, value: '', focused: true }] } },
+    { db, discord, nowSec: NOW },
+  );
+  const label = r.data.choices[0].name;
+  assert.ok(label.length <= 100);
+  assert.equal(label, `🔊 ${'a'.repeat(96)}`, 'the half emoji is dropped, not kept broken');
+  assert.doesNotMatch(label, /[\uD800-\uDBFF]$/);
+});
+
+test('update by someone else: the refusal names `calendar`, never the old `meet` option', async () => {
+  const t = setup();
+  await createStandup(t);
+  await t.run(setTz('America/Chicago', 'u2'));
+  const r = await t.run(slash('update', { name: 'Team Sync', calendar: 'no_meet' }, { user: 'u2' }));
+  assert.match(r.data.content, /can change `calendar`\./);
+  assert.doesNotMatch(r.data.content, /`meet`/);
+});
+
+test('location autocomplete: a failed channel lookup still offers what you typed', async () => {
+  const t = setup();
+  t.discord.listVoiceChannels = async () => ({ ok: false, error: 'HTTP 403' });
+  const r = await t.run({ type: 4, guild_id: 'g1', member: { user: { id: 'u1' } }, data: { name: 'new-meeting', options: [{ name: 'location', type: 3, value: 'Room 4', focused: true }] } });
+  assert.deepEqual(r.data.choices, [{ name: 'Room 4 (as typed)', value: 'Room 4' }]);
 });
 
 test('create: a brand-new name never mentions saved settings; a past meeting is described as "your earlier meeting"', async () => {

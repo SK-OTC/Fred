@@ -12,7 +12,7 @@
 //    to the organizer when a private follow-up is still possible.
 import { withCheckedMeetLink } from './bridge.js';
 import { bridgeTimeZone } from './time.js';
-import { rruleFor } from './repeat.js';
+import { rruleFor, untilStamp } from './repeat.js';
 import { getConnection } from './calendar-connections.js';
 import { addToCalendarLink, channelNotice, disconnectAndNotify, guestLinkMessage, staleEventMessage } from './calendar-failure.js';
 import {
@@ -48,12 +48,19 @@ export function chooseAction(m) {
  * An Apps Script (Code.gs) deployed before 2026-11-29 ignores `rrule` and only repeats 'weekly' meetings, so it saves a daily or
  * weekdays meeting as a single event. The current Code.gs answers with the rule it saved (`recurrence`); when that is missing or
  * different for one of the new repeats, the meeting keeps this error (shown in /upcoming-meetings) instead of looking synced.
+ * A Code.gs from before 2026-12-03 also ignores `until`, so its event repeats with no end: that is reported the same way.
  * The direct Google sign-in (OAuth) path always sends the rule itself.
  */
 export function staleScriptRepeat(m, res) {
-  if (providerOf(m) === 'oauth' || (m.repeat !== 'daily' && m.repeat !== 'weekdays')) return null;
-  if (res.recurrence === rruleFor(m.repeat, m.start_at, m.timezone)) return null;
-  return 'the Google event was saved as a single event, not a repeating one: your Apps Script (Code.gs) is older than the daily and weekdays repeats. Paste the new Code.gs into your Apps Script project, deploy a new version, then change this meeting again (for example its time) to update the event.';
+  if (providerOf(m) === 'oauth' || !m.repeat || m.repeat === 'none') return null;
+  const saved = String(res.recurrence ?? '');
+  if ((m.repeat === 'daily' || m.repeat === 'weekdays') && saved.replace(/;UNTIL=[^;]*/, '') !== rruleFor(m.repeat, m.start_at, m.timezone)) {
+    return 'the Google event was saved as a single event, not a repeating one: your Apps Script (Code.gs) is older than the daily and weekdays repeats. Paste the new Code.gs into your Apps Script project, deploy a new version, then change this meeting again (for example its time) to update the event.';
+  }
+  if (untilStamp(m.repeat_until) && !/;UNTIL=/.test(saved)) {
+    return 'the Google event repeats with no end date: your Apps Script (Code.gs) is older than the end date for repeats, so Google Calendar keeps showing the meeting after the last one. Discord stops at the end as usual. Paste the new Code.gs into your Apps Script project, deploy a new version, then change this meeting again (for example its time) to update the event.';
+  }
+  return null;
 }
 
 function buildPayload(m, action, guests) {
@@ -84,6 +91,9 @@ function buildPayload(m, action, guests) {
     // The exact recurrence rule (src/repeat.js), so the Google side never has to know the repeat names. Code.gs before 2026-11-29
     // reads only `repeat` and knows only 'weekly' (see staleScriptRepeat).
     rrule: rruleFor(m.repeat, m.start_at, m.timezone),
+    // The series' end, sent apart from `rrule` (the receiver adds ";UNTIL=" itself): a Code.gs from before 2026-12-03 accepts only
+    // the rules above and would refuse the whole event, so it still saves it, with no end (staleScriptRepeat says so). null = no end.
+    until: m.repeat && m.repeat !== 'none' ? untilStamp(m.repeat_until) : null,
     location: m.location ?? '',
     description: `Discord: https://discord.com/channels/${m.guild_id}/${m.channel_id}`,
     guests,

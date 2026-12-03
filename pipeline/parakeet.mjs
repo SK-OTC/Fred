@@ -41,7 +41,9 @@ export class ParakeetEngine {
     env = process.env,
     threads = Number(env.PARAKEET_THREADS) || os.cpus().length || 4,
     modelDir = env.PARAKEET_MODEL_DIR || '',
-    startupTimeoutMs = 300_000,
+    // record.yml installs Parakeet in the background while the meeting is recorded, and that wait counts here too, so it gives
+    // more time (PARAKEET_STARTUP_TIMEOUT_SEC). The default is 5 minutes.
+    startupTimeoutMs = (Number(env.PARAKEET_STARTUP_TIMEOUT_SEC) > 0 ? Number(env.PARAKEET_STARTUP_TIMEOUT_SEC) : 300) * 1000,
     requestTimeoutMs = (durationSec) => 60_000 + Math.max(0, durationSec || 0) * 2000,
     maxRestarts = 2,
     spawnImpl = spawn,

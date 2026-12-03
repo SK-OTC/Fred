@@ -1,6 +1,6 @@
 // Slash command handling. handleInteraction() is pure of the runtime: it takes the parsed
 // interaction plus { db, discord, nowSec } and returns the JSON response for Discord.
-import { InteractionType, ResponseType } from './discord.js';
+import { InteractionType, ResponseType, memberCanView } from './discord.js';
 import {
   allTimeZones,
   canonicalTimeZone,
@@ -44,6 +44,8 @@ import {
   confirmationText,
   formatReminder,
   formatRoles,
+  meetingRepeatText,
+  presetRepeatText,
   presetText,
   publicNoticeText,
   skipText,
@@ -57,9 +59,13 @@ import { ONLY_DISCORD_LOCATION, cmdRecording, planRecordingSetup } from './named
 import { getNamedSetup, isDefaultChoice, searchNamedSetupNames } from './named-setups.js';
 import { parseChannelLink } from './voice-link.js';
 import { plainName } from './messages.js';
-import { WEEKEND_START, isWeekendLocal, nextOccurrence, repeatLabel } from './repeat.js';
+import { DEFAULT_REPEAT_FOR, REPEAT_FOR, WEEKEND_START, isWeekendLocal, nextInSeries, nextOccurrence, seriesEnd, shiftLikeLocal } from './repeat.js';
 
 const MIN_LEAD_SEC = 60; // a meeting must start at least a minute from now
+const REPEAT_FOR_ALONE = '`repeat_for` sets how long a repeating meeting goes on, so pick a `repeat` too (daily, weekdays or weekly).';
+const BAD_REPEAT_FOR = 'Pick `repeat_for` from the list: 2 weeks, 1, 2, 3 or 6 months, or 1 year.';
+/** The end of a series that starts at `startSec` and runs for `repeatFor` (1 month when not chosen). */
+const repeatEndFor = (startSec, repeatFor, tz) => seriesEnd(startSec, repeatFor ?? DEFAULT_REPEAT_FOR, tz);
 const MAX_NAME = 80;
 const MAX_LOCATION = 200;
 
@@ -102,10 +108,28 @@ async function resolveTimezone(db, userId, explicit, fallback = null) {
   };
 }
 
-/** Role ids from ping, ping_2 ... ping_5 (comma-separated, no repeats), or undefined if none were given. */
+/**
+ * Role ids from ping, ping_2 ... ping_4 (comma-separated, no repeats), or undefined if none were given. `roleIds` is the saved list
+ * of a reused preset or meeting: it can hold a fifth role from before ping_5 was removed, and it is kept whole.
+ */
 function pingsFrom(o) {
-  const ids = [...new Set(PING_OPTION_NAMES.map((n) => o[n]).filter(Boolean))];
+  const ids = [...new Set((Array.isArray(o.roleIds) ? o.roleIds : PING_OPTION_NAMES.map((n) => o[n])).filter(Boolean))];
   return ids.length ? ids.join(',') : undefined;
+}
+
+/**
+ * The `calendar` choice (meet / no_meet / off) as the calendar and meet values the handlers use. Leaving it out leaves both out
+ * (the defaults apply). True/false is still read as before, for a Discord client that has not seen the new choices yet.
+ */
+export function calendarChoice(o) {
+  const v = o.calendar;
+  if (typeof v !== 'string') return o;
+  const out = { ...o };
+  if (v === 'meet') Object.assign(out, { calendar: true, meet: true });
+  else if (v === 'no_meet') Object.assign(out, { calendar: true, meet: false });
+  else if (v === 'off') Object.assign(out, { calendar: false, meet: undefined });
+  else delete out.calendar;
+  return out;
 }
 
 function cleanLocation(value) {
@@ -189,7 +213,7 @@ async function confirmAndAnnounce(ctx, meeting, { header, publicHeader, reminder
 // ---------- subcommands ----------
 
 /** Creates the meeting from fully resolved options (used by cmdCreate). */
-async function createMeeting(ctx, o, { notes = [], typedRecordingSetup = o.recording_setup !== undefined } = {}) {
+async function createMeeting(ctx, o, { notes = [], typedRecordingSetup = o.recording_setup !== undefined, typedRepeatFor = o.repeat_for !== undefined } = {}) {
   const { db, nowSec, userId, guildId, interaction } = ctx;
 
   const name = normalizeName(o.name ?? '');
@@ -218,6 +242,9 @@ async function createMeeting(ctx, o, { notes = [], typedRecordingSetup = o.recor
   if (!start.ok) return fail(start.message);
   // Google would still hold the weekend start as the series' first event, so a weekdays series must start on a weekday.
   if ((o.repeat ?? 'none') === 'weekdays' && isWeekendLocal(start.startAt, tzRes.tz)) return fail(WEEKEND_START);
+  // How long it repeats: typed, or from the preset (where a length with no repeat is simply not used).
+  if (o.repeat_for !== undefined && !REPEAT_FOR[o.repeat_for]) return fail(BAD_REPEAT_FOR);
+  if (typedRepeatFor && (o.repeat ?? 'none') === 'none') return fail(REPEAT_FOR_ALONE);
 
   if (await findActiveMeetingByName(db, guildId, name)) {
     return fail(`There's already a meeting called **${name}**. Use \`/update-meeting\` to change it, or pick another name.`);
@@ -240,6 +267,7 @@ async function createMeeting(ctx, o, { notes = [], typedRecordingSetup = o.recor
     start_at: start.startAt,
     reminder_minutes: rem.minutes ?? 15,
     repeat: o.repeat ?? 'none',
+    repeat_until: (o.repeat ?? 'none') === 'none' ? null : repeatEndFor(start.startAt, o.repeat_for, tzRes.tz),
     role_id: pingsFrom(o) ?? null,
     created_by: userId,
     duration_min: dur.minutes ?? DEFAULT_DURATION_MIN,
@@ -302,7 +330,8 @@ async function cmdUpdate(ctx, o) {
   // Anyone in the server may move a meeting's date or time. Everything else stays with its creator or someone with Manage Server.
   const managing = canManage(interaction, meeting, userId);
   if (!managing) {
-    const others = Object.keys(o).filter((k) => k !== 'name' && o[k] !== undefined && !TIME_OPTIONS.includes(k));
+    // `meet` comes from the `calendar` choice (calendarChoice), so it is named as `calendar`.
+    const others = [...new Set(Object.keys(o).filter((k) => k !== 'name' && o[k] !== undefined && !TIME_OPTIONS.includes(k)).map((k) => (k === 'meet' ? 'calendar' : k)))];
     if (others.length) {
       return fail(
         `Anyone can move this meeting's \`date\` or \`time\`, but only the person who created it, or someone with Manage Server, ` +
@@ -335,7 +364,9 @@ async function cmdUpdate(ctx, o) {
   const synced = Boolean(meeting.gcal_owner_id && meeting.gcal_event_id);
   if (o.apply_to === 'next' && !moving) return fail('`apply_to:next` moves only the next meeting, so give it a new `date` or `time`.');
   if (nextOnly) {
-    const others = ['new_name', 'channel', 'location', 'reminder', 'timezone', 'repeat', 'duration', 'team', 'calendar', 'meet', 'recording_setup', ...PING_OPTION_NAMES].filter((k) => o[k] !== undefined);
+    const others = ['new_name', 'channel', 'location', 'reminder', 'timezone', 'repeat', 'repeat_for', 'duration', 'team', 'calendar', 'recording_setup', ...PING_OPTION_NAMES].filter(
+      (k) => o[k] !== undefined || (k === 'calendar' && o.meet !== undefined),
+    );
     if (others.length) {
       return fail(
         `\`apply_to:next\` only moves the next meeting's date or time. Change ${others.map((k) => `\`${k}\``).join(', ')} with a separate \`/update-meeting\` (that applies to every meeting).`,
@@ -362,7 +393,7 @@ async function cmdUpdate(ctx, o) {
       const start = buildStart({ dateInput: o.date, timeInput: o.time, tz: tzRes.tz, nowSec, fallbackLocal: current });
       if (!start.ok) return fail(start.message);
       if (nextOnly) {
-        const following = nextOccurrence(regular, meeting.repeat, meeting.timezone, regular);
+        const following = nextInSeries(regular, meeting.repeat, meeting.timezone, regular, meeting.repeat_until);
         if (following !== null && start.startAt >= following) {
           return fail(
             `Only the next meeting moves with \`apply_to:next\`, so it has to stay before the one after it (${ts(following, 'F')}). To move every meeting, leave out \`apply_to\`.`,
@@ -418,10 +449,28 @@ async function cmdUpdate(ctx, o) {
     }
     changes.repeat = o.repeat;
   }
+  // ---- how long the series runs (repeat_until) ----
+  // repeat_for counts from the series' next meeting (at its new time, if it moves too). A meeting that starts repeating gets the
+  // default length; one that stops repeating loses its end. A series moved as a whole keeps its length: the end moves with it.
+  // A series made before repeats had an end keeps having none until repeat_for is given.
+  if (o.repeat_for !== undefined && !REPEAT_FOR[o.repeat_for]) return fail(BAD_REPEAT_FOR);
+  const willRepeat = (changes.repeat ?? meeting.repeat ?? 'none') !== 'none';
+  if (o.repeat_for !== undefined && !willRepeat) return fail(REPEAT_FOR_ALONE);
+  if (!nextOnly) {
+    const seriesStart = changes.start_at ?? regular;
+    const hasEnd = meeting.repeat_until !== null && meeting.repeat_until !== undefined;
+    if (!willRepeat) {
+      if (hasEnd) changes.repeat_until = null;
+    } else if (o.repeat_for !== undefined || !repeating) {
+      changes.repeat_until = repeatEndFor(seriesStart, o.repeat_for, changes.timezone ?? meeting.timezone);
+    } else if (hasEnd && 'start_at' in changes) {
+      changes.repeat_until = shiftLikeLocal(meeting.repeat_until, changes.timezone ?? meeting.timezone, regular, changes.start_at);
+    }
+  }
   if (o.meet !== undefined && (o.meet ? 1 : 0) !== (meeting.gcal_meet ?? 1)) {
     if (synced && meeting.gcal_created) {
       return fail(
-        "Google can't add or remove a Meet link once the event exists. Cancel the meeting with `/cancel-meeting` and create a new one with the `meet` option you want.",
+        "Google can't add or remove a Meet link once the event exists. Cancel the meeting with `/cancel-meeting` and create a new one with the `calendar` choice you want.",
       );
     }
     changes.gcal_meet = o.meet ? 1 : 0; // the event is not on Google yet, so the choice still applies
@@ -467,7 +516,7 @@ async function cmdUpdate(ctx, o) {
   }
 
   // Only changes guests can see need a Google update (reminders, repeat-free settings and role pings do not).
-  const guestVisible = ['name', 'start_at', 'timezone', 'location', 'duration_min', 'guest_team_key', 'channel_id', 'gcal_meet'].some(
+  const guestVisible = ['name', 'start_at', 'timezone', 'location', 'duration_min', 'guest_team_key', 'channel_id', 'gcal_meet', 'repeat_until'].some(
     (k) => k in changes && !sameValue(changes[k], meeting[k]),
   );
 
@@ -568,7 +617,11 @@ async function skipNext(ctx, meeting) {
   }
   const skipped = meeting.start_at; // when the next meeting was going to happen (its moved time, if it was moved)
   const original = meeting.regular_start_at ?? meeting.start_at; // the series' own time for it
-  const next = nextOccurrence(original, meeting.repeat, meeting.timezone, Math.max(original, nowSec));
+  const after = Math.max(original, nowSec);
+  const next = nextInSeries(original, meeting.repeat, meeting.timezone, after, meeting.repeat_until);
+  if (next === null && nextOccurrence(original, meeting.repeat, meeting.timezone, after) !== null) {
+    return fail('The next meeting is the last one of the series, so there is none after it to go on with. To cancel it, use `/cancel-meeting` without `apply_to`.');
+  }
   if (next === null) return fail('I could not work out when the meeting after the next one is, so nothing was cancelled.');
 
   const changes = { start_at: next, regular_start_at: null, gcal_instance_move: 0 };
@@ -590,7 +643,7 @@ async function cmdList(ctx) {
   const lines = meetings.map((m) => {
     const bits = [`**${m.name}** — ${ts(m.start_at, 'F')} (${ts(m.start_at, 'R')})`, `<#${m.channel_id}>`];
     bits.push(m.reminder_minutes > 0 ? `reminder ${formatReminder(m.reminder_minutes)}` : 'no reminder');
-    if (repeatLabel(m.repeat)) bits.push(repeatLabel(m.repeat));
+    if (meetingRepeatText(m)) bits.push(meetingRepeatText(m));
     let line = `• ${bits.join(' · ')}`;
     const problem = failed.get(m.id);
     if (problem) line += `\n   Problem: the ${problem.kind} message failed: ${problem.last_error}`;
@@ -620,6 +673,7 @@ async function findSavedSettings(ctx, name) {
       duration: preset.duration_min ? `${preset.duration_min}min` : undefined,
       timezone: preset.timezone ?? undefined,
       repeat: preset.repeat,
+      repeat_for: preset.repeat_for ?? undefined,
       team: preset.guest_team_key || 'none',
       calendar: preset.calendar !== 0,
       meet: preset.gcal_meet !== 0,
@@ -650,13 +704,13 @@ async function findSavedSettings(ctx, name) {
 
 /**
  * /new-meeting. If the name matches a saved preset (or an earlier meeting), its settings are
- * reused and anything typed here overrides them for this meeting only. `reuse:false` starts from scratch.
+ * reused and anything typed here overrides them for this meeting only. To start from scratch, use a new name.
  * The Google Calendar event always goes to the person running this command.
  */
 async function cmdCreate(ctx, o) {
   const { db, guildId, userId, interaction } = ctx;
   const wanted = normalizeName(o.name ?? '');
-  const base = wanted && o.reuse !== false ? await findSavedSettings(ctx, wanted) : null;
+  const base = wanted ? await findSavedSettings(ctx, wanted) : null;
 
   if (!base) {
     if (o.time === undefined) {
@@ -668,18 +722,15 @@ async function cmdCreate(ctx, o) {
   }
 
   const merged = { ...base };
-  for (const key of ['time', 'channel', 'location', 'reminder', 'duration', 'timezone', 'repeat', 'team', 'recording_setup']) {
+  for (const key of ['time', 'channel', 'location', 'reminder', 'duration', 'timezone', 'repeat', 'repeat_for', 'team', 'recording_setup']) {
     if (o[key] !== undefined) merged[key] = o[key];
   }
   merged.calendar = o.calendar !== undefined ? o.calendar : base.calendar ? undefined : false;
   merged.meet = o.meet !== undefined ? o.meet : base.meet ? undefined : false;
-  // Roles given here replace the saved set; otherwise the saved roles are reused.
+  // Roles given here replace the saved set; otherwise the saved roles are reused (all of them, even a fifth from before ping_5 went).
   const givenPings = pingsFrom(o);
-  const roles = givenPings ? givenPings.split(',') : base.ping;
   delete merged.ping;
-  roles.slice(0, PING_OPTION_NAMES.length).forEach((id, i) => {
-    merged[PING_OPTION_NAMES[i]] = id;
-  });
+  merged.roleIds = givenPings ? givenPings.split(',') : base.ping;
   delete merged.source;
   merged.date = o.date;
   if (merged.time === undefined) {
@@ -688,7 +739,7 @@ async function cmdCreate(ctx, o) {
 
   const notes = [
     `Used the saved settings from ${base.source === 'preset' ? 'the preset' : 'your earlier meeting'} **${base.name}**. ` +
-      'Anything you typed replaced the saved value for this meeting only. Add `reuse:false` to start from scratch.',
+      'Anything you typed replaced the saved value for this meeting only. To start from scratch, use a new name.',
   ];
   // A team that came from the saved settings (not typed now) must be one this person may invite.
   if (o.team === undefined && base.team !== 'none') {
@@ -703,7 +754,7 @@ async function cmdCreate(ctx, o) {
       merged.team = team.team_key;
     }
   }
-  return createMeeting(ctx, merged, { notes, typedRecordingSetup: o.recording_setup !== undefined });
+  return createMeeting(ctx, merged, { notes, typedRecordingSetup: o.recording_setup !== undefined, typedRepeatFor: o.repeat_for !== undefined });
 }
 
 async function cmdPresetSave(ctx, o) {
@@ -736,6 +787,7 @@ async function cmdPresetSave(ctx, o) {
     default_time: existing?.default_time ?? null,
     reminder_minutes: existing?.reminder_minutes ?? 15,
     repeat: existing?.repeat ?? 'none',
+    repeat_for: existing?.repeat_for ?? null,
     role_id: existing?.role_id ?? null,
     created_by: existing?.created_by ?? userId,
     duration_min: existing?.duration_min ?? null,
@@ -766,6 +818,11 @@ async function cmdPresetSave(ctx, o) {
   if (clearDuration) next.duration_min = null;
   else if (dur.minutes !== undefined) next.duration_min = dur.minutes;
   if (o.repeat !== undefined) next.repeat = o.repeat;
+  if (o.repeat_for !== undefined) {
+    if (!REPEAT_FOR[o.repeat_for]) return fail(BAD_REPEAT_FOR);
+    if (next.repeat === 'none') return fail(REPEAT_FOR_ALONE);
+    next.repeat_for = o.repeat_for;
+  }
   const pings = pingsFrom(o);
   if (pings !== undefined) next.role_id = pings;
   if (o.calendar !== undefined) next.calendar = o.calendar ? 1 : 0;
@@ -816,7 +873,7 @@ async function cmdPresets(ctx) {
     bits.push(p.channel_id ? `<#${p.channel_id}>` : 'current channel');
     bits.push(p.reminder_minutes > 0 ? `reminder ${formatReminder(p.reminder_minutes)}` : 'no reminder');
     bits.push(`duration ${p.duration_min ? formatReminder(p.duration_min) : '1 h'}`);
-    if (repeatLabel(p.repeat)) bits.push(repeatLabel(p.repeat));
+    if (presetRepeatText(p)) bits.push(presetRepeatText(p));
     if (p.role_id) bits.push(`pings ${formatRoles(p)}`);
     if (p.guest_team_key) bits.push(`team ${teams.get(p.guest_team_key) ?? `${p.guest_team_key} (deleted)`}`);
     bits.push(p.calendar === 0 ? 'calendar off' : 'calendar on');
@@ -873,6 +930,51 @@ function suggestZones(query) {
   return [...places, ...zones].slice(0, 25);
 }
 
+/** At most `max` UTF-16 units (Discord's limit for a choice), never cutting an emoji or other character in half. */
+function cutText(text, max) {
+  let out = text.slice(0, max);
+  if (/[\uD800-\uDBFF]$/.test(out)) out = out.slice(0, -1);
+  return out;
+}
+
+/**
+ * `location` suggestions: the server's voice channels as links (a meeting at one records by itself), the one you are in first.
+ * Only channels the person typing can see are listed (memberCanView, Discord's own rules), so private channel names are not shown
+ * to people outside them. If the roles cannot be read, only the channel they are in is listed. What they typed is offered first,
+ * so a room, a Zoom link or "none" still goes through as typed (Discord also accepts text that matches no suggestion).
+ */
+async function suggestLocations(ctx, typed) {
+  const q = String(typed ?? '').trim();
+  const asTyped = q && q.length <= 100 ? [{ name: `${q.length > 88 ? `${cutText(q, 85)}...` : q} (as typed)`, value: q }] : [];
+  const d = ctx.discord;
+  let list;
+  let roles;
+  let here;
+  try {
+    [list, roles, here] = await Promise.all([
+      d?.listVoiceChannels ? d.listVoiceChannels(ctx.guildId) : null,
+      d?.listRoles ? d.listRoles(ctx.guildId) : null,
+      ctx.userId && d?.getVoiceChannelOf ? d.getVoiceChannelOf(ctx.guildId, ctx.userId) : null,
+    ]);
+  } catch {
+    return asTyped;
+  }
+  if (!list?.ok) return asTyped;
+  const hereId = here?.ok ? here.channelId : null;
+  const memberRoleIds = Array.isArray(ctx.interaction?.member?.roles) ? ctx.interaction.member.roles : [];
+  const canView = (c) =>
+    c.id === hereId ||
+    (roles?.ok === true && memberCanView({ guildId: ctx.guildId, userId: ctx.userId, memberRoleIds, roles: roles.roles, overwrites: c.overwrites }));
+  const ql = q.toLowerCase();
+  const link = (id) => `https://discord.com/channels/${ctx.guildId}/${id}`;
+  const channels = list.channels
+    .filter(canView)
+    .filter((c) => !ql || c.name.toLowerCase().includes(ql))
+    .sort((a, b) => (b.id === hereId) - (a.id === hereId)) // stable: the rest keep Discord's order
+    .map((c) => ({ name: cutText(`🔊 ${c.name}${c.id === hereId ? " (you're in it)" : ''}`, 100), value: link(c.id) }));
+  return [...asTyped, ...channels.filter((c) => c.value !== q)].slice(0, 25);
+}
+
 /** The location a `recording_setup` choice would apply to, while the command is still being typed. */
 async function autocompleteLocation(ctx, command, inner) {
   const value = (n) => inner.find((o) => o.name === n)?.value;
@@ -881,7 +983,6 @@ async function autocompleteLocation(ctx, command, inner) {
   const name = value('name');
   if (!name) return null;
   if (command === 'new-meeting') {
-    if (value('reuse') === false) return null;
     return (await getPreset(ctx.db, ctx.guildId, name))?.location ?? (await findLatestMeetingByName(ctx.db, ctx.guildId, name))?.location ?? null;
   }
   if (command === 'update-meeting') return (await findActiveMeetingByName(ctx.db, ctx.guildId, name))?.location ?? null;
@@ -905,6 +1006,8 @@ async function handleAutocomplete(interaction, ctx) {
     if (parseChannelLink(await autocompleteLocation(ctx, command, inner))) {
       choices = (await searchNamedSetupNames(ctx.db, ctx.guildId, focused.value)).map((n) => ({ name: n.slice(0, 100), value: n }));
     }
+  } else if (focused?.name === 'location' && ctx.guildId) {
+    choices = await suggestLocations(ctx, focused.value);
   } else if (focused?.name === 'timezone') {
     choices = suggestZones(focused.value);
   } else if (focused?.name === 'team' && ctx.guildId && ctx.userId) {
@@ -956,15 +1059,15 @@ export async function handleInteraction(interaction, { db, discord, bridge = nul
   const o = optionMap(options);
   switch (name) {
     case 'new-meeting':
-      return cmdCreate(ctx, o);
+      return cmdCreate(ctx, calendarChoice(o));
     case 'update-meeting':
-      return cmdUpdate(ctx, o);
+      return cmdUpdate(ctx, calendarChoice(o));
     case 'cancel-meeting':
       return cmdCancel(ctx, o);
     case 'upcoming-meetings':
       return cmdList(ctx);
     case 'add-update-preset':
-      return cmdPresetSave(ctx, o);
+      return cmdPresetSave(ctx, calendarChoice(o));
     case 'meeting-presets':
       return cmdPresets(ctx);
     case 'delete-preset':

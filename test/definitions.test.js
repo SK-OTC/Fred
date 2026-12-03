@@ -87,13 +87,13 @@ test('recording_setup is on /new-meeting, /update-meeting and /add-update-preset
 });
 
 test('every option the handlers read exists in the definitions', () => {
-  for (const n of ['name', 'date', 'time', 'channel', 'location', 'reminder', 'timezone', 'repeat', 'ping', 'ping_5', 'duration', 'team', 'calendar', 'meet', 'reuse']) {
+  for (const n of ['name', 'date', 'time', 'channel', 'location', 'reminder', 'timezone', 'repeat', 'ping', 'ping_4', 'duration', 'team', 'calendar']) {
     assert.ok(optionNames('new-meeting').includes(n), `new-meeting.${n}`);
   }
-  for (const n of ['name', 'new_name', 'date', 'time', 'channel', 'location', 'reminder', 'timezone', 'repeat', 'ping', 'duration', 'team', 'calendar', 'meet']) {
+  for (const n of ['name', 'new_name', 'date', 'time', 'channel', 'location', 'reminder', 'timezone', 'repeat', 'ping', 'duration', 'team', 'calendar']) {
     assert.ok(optionNames('update-meeting').includes(n), `update-meeting.${n}`);
   }
-  for (const n of ['name', 'time', 'channel', 'location', 'reminder', 'timezone', 'repeat', 'ping', 'duration', 'team', 'calendar', 'meet']) {
+  for (const n of ['name', 'time', 'channel', 'location', 'reminder', 'timezone', 'repeat', 'ping', 'duration', 'team', 'calendar']) {
     assert.ok(optionNames('add-update-preset').includes(n), `add-update-preset.${n}`);
   }
   assert.deepEqual(optionNames('cancel-meeting'), ['name', 'apply_to']);
@@ -102,6 +102,21 @@ test('every option the handlers read exists in the definitions', () => {
   assert.deepEqual(optionNames('remove-team-member'), ['team', 'emails', 'all']);
   assert.deepEqual(optionNames('show-teams'), ['team']);
   assert.deepEqual(optionNames('calendar'), ['url']);
+});
+
+test('meeting options: no reuse, ping_5 or meet; calendar is one choice; location suggests voice channels', () => {
+  for (const c of ['new-meeting', 'update-meeting', 'add-update-preset']) {
+    const names = optionNames(c);
+    for (const gone of ['reuse', 'ping_5', 'meet']) assert.ok(!names.includes(gone), `${c}.${gone}`);
+    assert.deepEqual(names.filter((n) => n.startsWith('ping')), ['ping', 'ping_2', 'ping_3', 'ping_4'], c);
+    const cal = byName(c).options.find((o) => o.name === 'calendar');
+    assert.equal(cal.type, 3, `${c}.calendar is a choice`);
+    assert.deepEqual(cal.choices.map((x) => x.value), ['meet', 'no_meet', 'off'], c);
+    const loc = byName(c).options.find((o) => o.name === 'location');
+    assert.equal(loc.autocomplete, true, `${c}.location`);
+    assert.equal(loc.max_length, 200, `${c}.location still takes any text`);
+  }
+  assert.equal(optionNames('new-meeting').length, 17);
 });
 
 test('recording commands: optional voice-channel picker (voice channels only), stop has force', () => {

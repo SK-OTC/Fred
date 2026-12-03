@@ -124,6 +124,20 @@ export function addDaysLocal(ms, tz, days) {
   return r.ok ? r.ms : r.shiftedMs;
 }
 
+/**
+ * Move an instant by whole calendar months, keeping the same wall-clock time in the zone. A day the target month does not have
+ * becomes its last day (Jan 31 + 1 month = Feb 28, or 29 in a leap year).
+ */
+export function addMonthsLocal(ms, tz, months) {
+  const lp = localParts(ms, tz);
+  const first = new Date(Date.UTC(lp.y, lp.m - 1 + months, 1));
+  const y = first.getUTCFullYear();
+  const m = first.getUTCMonth() + 1;
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const r = zonedToUtc({ y, m, d: Math.min(lp.d, lastDay), h: lp.h, mi: lp.mi }, tz);
+  return r.ok ? r.ms : r.shiftedMs;
+}
+
 /** Parses "YYYY-MM-DD", "today", or "tomorrow" (relative to `nowMs` in the zone). */
 export function parseDate(input, tz, nowMs) {
   const s = String(input ?? '').trim().toLowerCase();

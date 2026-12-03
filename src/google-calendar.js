@@ -14,6 +14,7 @@
 import { getAccessToken } from './calendar-access.js';
 
 const RRULE_RE = /^RRULE:FREQ=(?:DAILY|WEEKLY(?:;BYDAY=(?:SU|MO|TU|WE|TH|FR|SA)(?:,(?:SU|MO|TU|WE|TH|FR|SA)){0,6})?)$/;
+const UNTIL_RE = /^\d{8}T\d{6}Z$/; // UTC, as in Google's recurring events guide (UNTIL=20110701T170000Z)
 
 const EVENTS = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -67,7 +68,9 @@ export function buildEventResource(p, { isCreate }) {
   // The rule comes from the Worker (src/repeat.js); only the shapes it makes are accepted. Older callers send only `repeat`.
   if (p.rrule !== undefined && p.rrule !== null) {
     if (!RRULE_RE.test(String(p.rrule))) throw new InvalidEvent('unsupported recurrence rule');
-    resource.recurrence = [String(p.rrule)];
+    // The series' end comes apart from the rule (see buildPayload in calendar-sync.js). null = no end.
+    if (p.until !== undefined && p.until !== null && !UNTIL_RE.test(String(p.until))) throw new InvalidEvent('unsupported recurrence end');
+    resource.recurrence = [p.until ? `${p.rrule};UNTIL=${p.until}` : String(p.rrule)];
   } else if (p.repeat === 'weekly') {
     resource.recurrence = ['RRULE:FREQ=WEEKLY'];
   }

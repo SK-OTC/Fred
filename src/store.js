@@ -38,6 +38,7 @@ const MEETING_COLUMNS = new Set([
   'regular_start_at',
   'gcal_instance_move',
   'gcal_skip_start_at',
+  'repeat_until',
 ]);
 
 // ---------- users ----------
@@ -100,8 +101,8 @@ export async function insertMeeting(db, m, nowSec) {
          (guild_id, name, name_key, channel_id, location, timezone, start_at, reminder_minutes,
           repeat, role_id, created_by, status, created_at, updated_at,
           duration_min, guest_team_key, gcal_owner_id, gcal_event_id, gcal_dirty, gcal_version,
-          gcal_followup_app_id, gcal_followup_token, gcal_followup_expires, gcal_meet, gcal_provider, recording_setup)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          gcal_followup_app_id, gcal_followup_token, gcal_followup_expires, gcal_meet, gcal_provider, recording_setup, repeat_until)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       m.guild_id,
@@ -129,6 +130,7 @@ export async function insertMeeting(db, m, nowSec) {
       m.gcal_meet === 0 || m.gcal_meet === false ? 0 : 1,
       m.gcal_provider ?? null,
       m.recording_setup || null,
+      m.repeat_until ?? null,
     )
     .run();
   return res.meta.last_row_id;
@@ -237,15 +239,17 @@ export async function savePreset(db, p, nowSec) {
     .prepare(
       `INSERT INTO presets
          (guild_id, name, name_key, channel_id, location, timezone, default_time, reminder_minutes,
-          repeat, role_id, created_by, created_at, updated_at, duration_min, guest_team_key, calendar, gcal_meet, recording_setup)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          repeat, role_id, created_by, created_at, updated_at, duration_min, guest_team_key, calendar, gcal_meet, recording_setup,
+          repeat_for)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (guild_id, name_key) DO UPDATE SET
          name = excluded.name, channel_id = excluded.channel_id, location = excluded.location,
          timezone = excluded.timezone, default_time = excluded.default_time,
          reminder_minutes = excluded.reminder_minutes, repeat = excluded.repeat,
          role_id = excluded.role_id, updated_at = excluded.updated_at,
          duration_min = excluded.duration_min, guest_team_key = excluded.guest_team_key,
-         calendar = excluded.calendar, gcal_meet = excluded.gcal_meet, recording_setup = excluded.recording_setup`,
+         calendar = excluded.calendar, gcal_meet = excluded.gcal_meet, recording_setup = excluded.recording_setup,
+         repeat_for = excluded.repeat_for`,
     )
     .bind(
       p.guild_id,
@@ -266,6 +270,7 @@ export async function savePreset(db, p, nowSec) {
       p.calendar === 0 || p.calendar === false ? 0 : 1,
       p.gcal_meet === 0 || p.gcal_meet === false ? 0 : 1,
       p.recording_setup || null,
+      p.repeat_for || null,
     )
     .run();
 }

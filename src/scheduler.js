@@ -7,7 +7,7 @@
 //    it is marked 'skipped' instead of sending a misleading "starts in 5 minutes" message.
 //  - Retries with backoff for network errors / 5xx / rate limits; permanent errors
 //    (missing channel or permissions) fail immediately and show up in /upcoming-meetings.
-import { nextOccurrence } from './repeat.js';
+import { nextInSeries } from './repeat.js';
 import {
   claimDueJobs,
   finishJob,
@@ -43,9 +43,9 @@ function isCurrent(job, meeting) {
 
 /** After a meeting's start job finishes (any outcome), roll it forward to its next occurrence (src/repeat.js) or mark it done. */
 // A next meeting moved on its own (/update-meeting apply_to:next) is counted from the series' time it replaced (regular_start_at),
-// so the series goes on at its usual time and the move is forgotten.
+// so the series goes on at its usual time and the move is forgotten. A series that has reached its end (repeat_until) is done.
 async function afterStart(db, meeting, nowSec) {
-  const next = nextOccurrence(meeting.regular_start_at ?? meeting.start_at, meeting.repeat, meeting.timezone, nowSec);
+  const next = nextInSeries(meeting.regular_start_at ?? meeting.start_at, meeting.repeat, meeting.timezone, nowSec, meeting.repeat_until);
   if (next === null) {
     await updateMeeting(db, meeting.id, { status: 'done' }, nowSec);
     return;

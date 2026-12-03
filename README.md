@@ -122,7 +122,7 @@ with what you hear when you play both speakers' files together.
 | `pipeline/summary.mjs`, `prompts.mjs`, `dates.mjs`, `verify.mjs`, `cloudflare.mjs`, `providers.mjs`, `budget.mjs` | The summary: prompts, the Cloudflare (Gemma 4, gpt-oss-120b, Llama 3.3) and Groq clients and their fallback order, the date check, the check against the transcript, the Neuron budget |
 | `pipeline/upload.mjs`, `summary-message.mjs` | Sending the finished transcript to the Worker; the one Discord message that holds the summary and the link |
 | `scripts/transcribe.mjs` | Command line: a folder of `speaker-N-001.ogg` files in, a transcript (and optionally a summary) out |
-| `.github/workflows/record.yml` | The job the Worker starts (or you start by hand): installs Parakeet, caches its model, records, transcribes, posts |
+| `.github/workflows/record.yml` | The job the Worker starts (or you start by hand): restores the cached Parakeet model, records while Parakeet installs in the background (`scripts/parakeet-setup.sh`), transcribes, posts |
 | `.github/workflows/spike-parakeet.yml`, `scripts/spike/` | Manual measurements: Parakeet's speed on a runner, VAD versus windows, a Cloudflare API probe |
 
 ### Try the transcription on a recording you already have
@@ -207,7 +207,8 @@ It refuses to record if it can neither rename itself nor post the notice.
 | `GROQ_MODEL` / `LLM_MODEL` | `whisper-large-v3` / `openai/gpt-oss-120b` | Speech and summary models |
 | `ENGINE_ORDER` | `parakeet,groq` | Transcription engines, main first (`groq,parakeet` flips them). A repository *variable*: public, so names only |
 | `PARAKEET_BUDGET_MIN` | 120 | Minutes transcription may take before the rest goes to the fallback (5 to 300). Also a repository variable |
-| `PARAKEET_PYTHON`, `PARAKEET_MODEL_DIR`, `PARAKEET_THREADS` | set by the workflow | Python with `onnx-asr`, where the model is cached, ONNX threads (default: all vCPUs) |
+| `PARAKEET_PYTHON`, `PARAKEET_MODEL_DIR`, `PARAKEET_THREADS` | set by the workflow | Python with `onnx-asr` (in the workflow, `scripts/parakeet-python.sh`, which waits for the background install), where the model is cached, ONNX threads (default: all vCPUs) |
+| `PARAKEET_SETUP_DIR`, `PARAKEET_SETUP_WAIT_SEC`, `PARAKEET_STARTUP_TIMEOUT_SEC` | set by the workflow | where the background install puts the venv and its status, how long the wrapper waits for it (default 300 s), how long Parakeet may take to start, the wait included (default 300 s) |
 | `SUMMARY_MODEL_ORDER` | `cloudflare-gemma,cloudflare-gpt-oss,groq-gpt-oss` | Which models write the summary, first choice first. A repository variable |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | unset | Secrets for the Cloudflare summary model (the id is 32 hex characters; the token needs Workers AI only) |
 | `READY_TIMEOUT_SEC` | 30 | How long to wait for the voice connection to be ready (5 to 120) |
@@ -285,7 +286,9 @@ different licence for its hosted service; the Hugging Face model card governs th
 
 ## Tests
 
-`npm test` runs the offline tests. They need no network and no keys.
+`npm test` runs the offline tests. They need no network and no keys. GitHub runs them too (`.github/workflows/test.yml`)
+on every push to `main` and every pull request; a failure shows as a red cross on the commit. The recording job does not run
+them, so a meeting is never delayed (about 50 seconds) or blocked by a test.
 
 * **Recorder and pipeline:** the settings parsers, pass/fail rules, the Ogg writer, the aligned tracks and overlap
   measurement, the speech-span and batch logic, transcript clean-up and merging, the rate limiters, the Groq retry rules
@@ -311,7 +314,10 @@ different licence for its hosted service; the Hugging Face model card governs th
   starting twice) and `test/voice-link.test.js` (what counts as a link).
 * **Prompts:** `test/prompts.test.js` pins every rule the summary prompts must ask for (each one made a visible difference when tested on two real meetings on 2026-11-23): the meeting context and the calendar of dates to copy from; specific bullets, never one that only names a topic; the leave-out list (side chat, resumes, anything private); naming people who are only mentioned; the format (a title line, topic sections without timestamps, then one **Next steps** list with exactly one `[hh:mm:ss]` per item); the word limit that grows with the meeting; and the one example (invented names). `test/dates.test.js` covers the date check, and `test/summary-chain.test.js` the two drafts and their merge.
 * **Python:** `pipeline/test_parakeet_worker.py` (8 tests of the window splitting and the worker protocol). `npm test` does not
-  run it; `record.yml` does, before each recording.
+  run it; `test.yml` does on every push, and `record.yml` runs it in the background while it records (a failure there means
+  Parakeet is not used and Groq Whisper transcribes; the job's last step shows the install log).
+* **Background install:** `test/parakeet-setup.test.js` runs `scripts/parakeet-setup.sh` and `scripts/parakeet-python.sh` with bash
+  against a fake Python (waiting, a failed or unfinished install, handing over arguments and input).
 
 Tests that decode audio with ffmpeg (`ogg.test.js` and `pipeline-engines.test.js`) are skipped when ffmpeg is not installed.
 `npm run smoke` is a separate check: it runs the Worker on the real Workers runtime with a local database and a mock Discord
@@ -406,7 +412,13 @@ Talk before the start is recorded and kept in the transcript; the transcript's c
 recorder waits up to 15 minutes for someone to come. Nothing is posted at that point. At the start time the start job tries again
 if the early start was refused (for example because another recording in the server had not ended yet), and either way it
 reports the outcome. The link must be the whole location, in this form (what Discord's "Copy Link" gives):
-`https://discord.com/channels/<server id>/<voice channel id>`. Anything else (a Google Meet or Zoom link, a message link, a
+`https://discord.com/channels/<server id>/<voice channel id>`. You rarely type it: the `location` option suggests the server's
+voice channels as you type (the one you are in first) and fills in the link. Only channels the person typing can see are
+suggested: the bot reads the server's roles and each channel's permission overwrites and applies Discord's own rules (see
+Discord's permissions guide), so a private channel's name is never shown to someone outside it. If the roles cannot be read, only
+the channel you are in is suggested. The server owner sees everything in Discord but, without Administrator, may get fewer
+suggestions (the bot does not look up who the owner is). Any channel can still be pasted as a link. What you typed is offered
+first, so a room or a Zoom link goes through unchanged. Anything else (a Google Meet or Zoom link, a message link, a
 `<#channel>` mention, plain text) never records, and the normal "starting now" message is posted with nothing added.
 
 It also requires all of these: the link is for the meeting's own server; the channel is a voice channel the bot can see; nothing
@@ -543,8 +555,8 @@ private and not indexed, and `POST /` is still Discord's command endpoint.
 
 Each project manager (PM) connects **their own** Google account once: `/calendar`, then the **Connect** button. The bot keeps one encrypted refresh
 token per PM and acts on that PM's primary calendar. `/new-meeting`, `/update-meeting` and `/cancel-meeting` then create, move and
-delete the Google event (guests get Google's invite, update and cancellation emails; a Google Meet link is made unless you pass
-`meet:false`). The older Apps Script bridge (`Code.gs`, `BRIDGE_SECRET`) still works for anyone who connected it with
+delete the Google event (guests get Google's invite, update and cancellation emails; a Google Meet link is made unless you pick
+`calendar:` "Add to Google Calendar, no Meet link"; "Don't add to Google Calendar" leaves the meeting off the calendar). The older Apps Script bridge (`Code.gs`, `BRIDGE_SECRET`) still works for anyone who connected it with
 `/calendar url:...`; a meeting stays on whichever route it was first put on a calendar through.
 
 **What it does and does not do**
@@ -618,7 +630,7 @@ npm run register            # registers the slash commands (/calendar takes an o
    minute: a private note, a Meet link posted in the channel, the event on the PM's calendar, an invite email to the guest.
 4. `/update-meeting name:Calendar test time:4pm`: the same event moves (still one event) and the guest gets an update email.
 5. `/cancel-meeting name:Calendar test`: the event is removed and the guest gets a cancellation email.
-6. `/new-meeting ... meet:false`: no Meet link.
+6. `/new-meeting ... calendar:` "Add to Google Calendar, no Meet link": the event has no Meet link.
 7. Revoke the app at myaccount.google.com/permissions, then change a meeting: you get two DMs (a reconnect link, and a note about the
    meeting), the channel gets an Add-to-Calendar link with no email addresses, `calendar_connections.status` is `disconnected` with
    the token empty, and the bot keeps answering commands.

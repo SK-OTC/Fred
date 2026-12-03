@@ -168,6 +168,58 @@ export function createDiscordClient({ token, apiBase = 'https://discord.com/api/
     }
   }
 
+  /**
+   * The server's voice channels, in the order Discord's channel list shows them (channels outside a category first, then by
+   * category, then by position inside it): { ok: true, channels: [{ id, name, overwrites }] } or { ok: false, error }. Discord
+   * leaves out channels the bot cannot view, which the bot could not record anyway. `overwrites` are the channel's own permission
+   * overwrites ({ id, type, allow, deny }), for memberCanView.
+   */
+  async function listVoiceChannels(guildId) {
+    const got = await getJson(`${apiBase}/guilds/${guildId}/channels`);
+    if (!got.ok) return got;
+    const list = got.body;
+    if (!Array.isArray(list)) return { ok: false, error: 'unreadable answer' };
+    const categoryPos = new Map(list.filter((c) => c && Number(c.type) === 4).map((c) => [String(c.id), Number(c.position) || 0]));
+    const rank = (c) => (c.parent_id && categoryPos.has(String(c.parent_id)) ? categoryPos.get(String(c.parent_id)) : -1);
+    const channels = list
+      .filter((c) => c && Number(c.type) === 2 && /^\d+$/.test(String(c.id)))
+      .sort((a, b) => rank(a) - rank(b) || (Number(a.position) || 0) - (Number(b.position) || 0))
+      .map((c) => ({
+        id: String(c.id),
+        name: String(c.name ?? ''),
+        overwrites: (Array.isArray(c.permission_overwrites) ? c.permission_overwrites : []).map((o) => ({
+          id: String(o?.id),
+          type: Number(o?.type),
+          allow: String(o?.allow ?? '0'),
+          deny: String(o?.deny ?? '0'),
+        })),
+      }));
+    return { ok: true, channels };
+  }
+
+  /** The server's roles and their server-wide permissions: { ok: true, roles: [{ id, permissions }] } or { ok: false, error }. */
+  async function listRoles(guildId) {
+    const got = await getJson(`${apiBase}/guilds/${guildId}/roles`);
+    if (!got.ok) return got;
+    if (!Array.isArray(got.body)) return { ok: false, error: 'unreadable answer' };
+    return { ok: true, roles: got.body.filter(Boolean).map((r) => ({ id: String(r.id), permissions: String(r.permissions ?? '0') })) };
+  }
+
+  async function getJson(url) {
+    let res;
+    try {
+      res = await doFetch(url, { headers: { Authorization: `Bot ${token}`, 'User-Agent': 'DiscordBot (meeting-time-bot, 1.0.0)' } });
+    } catch (e) {
+      return { ok: false, error: `network error: ${e?.message ?? e}` };
+    }
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    try {
+      return { ok: true, body: await res.json() };
+    } catch {
+      return { ok: false, error: 'unreadable answer' };
+    }
+  }
+
   /** A private message from the bot to one person (opens the DM channel first). Fails if they have DMs from this server closed. */
   async function sendDirectMessage(userId, { content }) {
     let res;
@@ -191,5 +243,40 @@ export function createDiscordClient({ token, apiBase = 'https://discord.com/api/
     return postMessage(channelId, { content });
   }
 
-  return { postMessage, sendFollowup, editOriginal, sendDirectMessage, getVoiceChannelOf, getChannel };
+  return { postMessage, sendFollowup, editOriginal, sendDirectMessage, getVoiceChannelOf, getChannel, listVoiceChannels, listRoles };
+}
+
+const ADMINISTRATOR = 1n << 3n; // Discord permission bit
+
+/**
+ * Whether a member can see a channel (View Channel), worked out the way Discord's permissions guide describes: the @everyone
+ * role's permissions plus those of the member's roles; Administrator sees everything; then the channel's @everyone overwrite,
+ * then the overwrites of the member's roles (denies, then allows), then the member's own overwrite. The server owner, who
+ * sees everything, is not known here, so an owner without Administrator may be told no: the safe direction.
+ * Anything unreadable counts as "cannot see".
+ */
+export function memberCanView({ guildId, userId, memberRoleIds = [], roles = [], overwrites = [] }) {
+  try {
+    const perms = new Map(roles.map((r) => [String(r.id), BigInt(r.permissions)]));
+    const mine = new Set(memberRoleIds.map(String));
+    let p = perms.get(String(guildId)) ?? 0n;
+    for (const id of mine) p |= perms.get(id) ?? 0n;
+    if (p & ADMINISTRATOR) return true;
+    const everyone = overwrites.find((o) => o.type === 0 && o.id === String(guildId));
+    if (everyone) p = (p & ~BigInt(everyone.deny)) | BigInt(everyone.allow);
+    let allow = 0n;
+    let deny = 0n;
+    for (const o of overwrites) {
+      if (o.type === 0 && o.id !== String(guildId) && mine.has(o.id)) {
+        allow |= BigInt(o.allow);
+        deny |= BigInt(o.deny);
+      }
+    }
+    p = (p & ~deny) | allow;
+    const own = overwrites.find((o) => o.type === 1 && o.id === String(userId));
+    if (own) p = (p & ~BigInt(own.deny)) | BigInt(own.allow);
+    return (p & VIEW_CHANNEL) !== 0n;
+  } catch {
+    return false;
+  }
 }

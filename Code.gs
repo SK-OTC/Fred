@@ -200,11 +200,13 @@ function buildResource_(req, isCreate) {
     guestsCanInviteOthers: false
   };
   // The Worker sends the exact rule (daily, weekdays or weekly; since 2026-11-29). Only the shapes it makes are accepted.
+  // Since 2026-12-03 it also sends the series' end apart from the rule (`until`, UTC like 20270102T085959Z); none = no end.
   if (req.rrule) {
     if (!/^RRULE:FREQ=(?:DAILY|WEEKLY(?:;BYDAY=(?:SU|MO|TU|WE|TH|FR|SA)(?:,(?:SU|MO|TU|WE|TH|FR|SA)){0,6})?)$/.test(String(req.rrule))) {
       throw new Error('unsupported recurrence rule');
     }
-    resource.recurrence = [String(req.rrule)];
+    if (req.until && !/^\d{8}T\d{6}Z$/.test(String(req.until))) throw new Error('unsupported recurrence end');
+    resource.recurrence = [String(req.rrule) + (req.until ? ';UNTIL=' + String(req.until) : '')];
   } else if (req.repeat === 'weekly') {
     resource.recurrence = ['RRULE:FREQ=WEEKLY'];
   }

@@ -12,7 +12,7 @@ import { createConnectCode, markDisconnected } from './calendar-connections.js';
 import { hyperlink } from './discord-links.js';
 import { buildAuthUrl } from './google-oauth.js';
 import { bridgeTimeZone } from './time.js';
-import { rruleFor } from './repeat.js';
+import { rruleWithEnd } from './repeat.js';
 
 const TEMPLATE_URL = 'https://calendar.google.com/calendar/render';
 const stamp = (sec) => new Date(sec * 1000).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z'); // 20261125T210000Z
@@ -26,7 +26,7 @@ function templateUrl(m, guests) {
   p.set('details', `Discord: https://discord.com/channels/${m.guild_id}/${m.channel_id}`);
   if (m.location) p.set('location', String(m.location).slice(0, 200));
   p.set('ctz', bridgeTimeZone(m.timezone));
-  const rrule = rruleFor(m.repeat, m.start_at, m.timezone);
+  const rrule = rruleWithEnd(m.repeat, m.start_at, m.timezone, m.repeat_until);
   if (rrule) p.set('recur', rrule);
   if (guests.length) p.set('add', guests.join(','));
   return u.toString();

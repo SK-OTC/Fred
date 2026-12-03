@@ -49,14 +49,14 @@ jobs:
             sudo apt-get install -y -qq ffmpeg
           fi
           ffmpeg -version | head -n 1
-      - name: Offline checks
-        run: npm test
-      - name: Install Parakeet, the main transcriber (onnx-asr, pinned to the version it was tested with)
+      # Parakeet (the main transcriber) is only needed once the meeting is over, so it is installed and checked in the
+      # background (scripts/parakeet-setup.sh) and the recorder joins the call without waiting for it. The process keeps
+      # running into the next steps; the runner stops leftover processes only when the job ends. The recorder starts
+      # Parakeet through scripts/parakeet-python.sh, which waits for the install. If it fails, Groq Whisper is used.
+      - name: Start installing Parakeet in the background
         run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q "onnx-asr[cpu,hub]==0.12.0"
-      - name: Parakeet worker checks
-        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest pipeline.test_parakeet_worker'
+          chmod +x scripts/parakeet-setup.sh scripts/parakeet-python.sh
+          nohup scripts/parakeet-setup.sh "$RUNNER_TEMP" >"$RUNNER_TEMP/parakeet-setup.log" 2>&1 &
       # The model (about 660 MB) is downloaded from Hugging Face at run time. The cache key is the hash of
       # pipeline/parakeet-model.json, which pins the exact model revision, so changing the revision refreshes the cache.
       - name: Cache the Parakeet model
@@ -84,6 +84,14 @@ jobs:
           # ENGINE_ORDER empty means the default "parakeet,groq"; set "groq,parakeet" to flip. PARAKEET_BUDGET_MIN empty means 120.
           ENGINE_ORDER: ${{ vars.ENGINE_ORDER }}
           PARAKEET_BUDGET_MIN: ${{ vars.PARAKEET_BUDGET_MIN }}
-          PARAKEET_PYTHON: ${{ runner.temp }}/venv/bin/python
+          PARAKEET_PYTHON: ${{ github.workspace }}/scripts/parakeet-python.sh
+          PARAKEET_SETUP_DIR: ${{ runner.temp }}
+          PARAKEET_SETUP_WAIT_SEC: "600"
+          PARAKEET_STARTUP_TIMEOUT_SEC: "900"
           PARAKEET_MODEL_DIR: ${{ github.workspace }}/.cache/parakeet-v2-int8
         run: node recorder/record.mjs
+      # The background install's own output (pip and the Python checks; nothing from the meeting), for when Parakeet was not
+      # used. Shown after the recording so it never delays it.
+      - name: Parakeet install log
+        if: always()
+        run: cat "$RUNNER_TEMP/parakeet-setup.log" 2>/dev/null || echo "no install log"

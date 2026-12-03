@@ -6,19 +6,19 @@ Discord slash commands that post meeting times (as Discord timestamps, so everyo
 /set-timezone  timezone:America/Chicago          (once per person)
 
 /new-meeting  name:Team Sync  date:2026-11-20  time:3pm
-                      [channel] [location] [reminder:2h] [timezone] [repeat:daily|weekdays|weekly] [ping:@role ping_2 ... ping_5]
-/update-meeting  name:Team Sync  [new_name] [date] [time] [apply_to:all|next] [channel] [location] [reminder] [timezone] [repeat] [ping]
+                      [channel] [location] [reminder:2h] [timezone] [repeat:daily|weekdays|weekly] [repeat_for:2w|1m|2m|3m|6m|1y] [ping:@role ping_2 ... ping_4]
+/update-meeting  name:Team Sync  [new_name] [date] [time] [apply_to:all|next] [channel] [location] [reminder] [timezone] [repeat] [repeat_for] [ping]
 /cancel-meeting  name:Team Sync  [apply_to:all|next]
 /upcoming-meetings
 
-/add-update-preset  name:Team Sync  [time:3pm] [channel] [location] [reminder] [timezone] [repeat] [ping]
+/add-update-preset  name:Team Sync  [time:3pm] [channel] [location] [reminder] [timezone] [repeat] [repeat_for] [ping]
 /meeting-presets
 /delete-preset name:Team Sync
 
 /help                                            (what each command does; admins also see /recording)
 ```
 
-**Presets and reuse.** Save a meeting's settings once with `/add-update-preset`, then run `/new-meeting name:Team Sync date:2026-11-27`: when `name` matches a saved preset, its settings (time, location, reminder, pings, duration, team, channel, repeat) are reused, and anything you add (a different `time`, `location`, `reminder`, and so on) applies to that one meeting only. If there is no preset with that name, `create` reuses the latest past meeting with that name, at the same local time. The private confirmation always says when saved settings were used; add `reuse:false` to ignore them and start from scratch. A brand-new name needs a `time`, as before. Running `/add-update-preset` on an existing name changes only the options you pass (`time:none` or `location:none` clears them).
+**Presets and reuse.** Save a meeting's settings once with `/add-update-preset`, then run `/new-meeting name:Team Sync date:2026-11-27`: when `name` matches a saved preset, its settings (time, location, reminder, pings, duration, team, channel, repeat) are reused, and anything you add (a different `time`, `location`, `reminder`, and so on) applies to that one meeting only. If there is no preset with that name, `create` reuses the latest past meeting with that name, at the same local time. The private confirmation always says when saved settings were used; to start from scratch, use a new name. A brand-new name needs a `time`, as before. Running `/add-update-preset` on an existing name changes only the options you pass (`time:none` or `location:none` clears them).
 
 ## What it does
 
@@ -63,11 +63,22 @@ Behaviour worth knowing:
   2026-11-29, migration 0022). Weekdays are judged on the meeting zone's calendar, not UTC. A weekdays meeting must start (and
   stay, when moved) on a weekday; a weekend date is refused with a clear message. After each occurrence the meeting moves to its
   next one; a series that fell behind (the bot was down) resumes at the next future occurrence, never in the past.
+- **How long it repeats (`repeat_for`, 2026-12-03, migration 0028):** 2 weeks, 1, 2, 3 or 6 months, or 1 year; 1 month when not
+  chosen. The end is counted from the first meeting, in calendar months at the same local time (31 January + 1 month = 28 February),
+  and no meeting starts at or after it (`meetings.repeat_until`). After the last meeting the series is done. Replies and
+  `/upcoming-meetings` show the date of the last meeting. On `/update-meeting`, `repeat_for` counts from the next meeting; moving
+  the whole series moves the end with it (same length); `apply_to:next` never changes the end; a meeting that starts repeating gets
+  1 month, one that stops loses its end. A preset keeps its length for the meetings made from it; a reused past meeting does not
+  (1 month unless `repeat_for` is typed). Meetings made before this change keep no end until `repeat_for` is set on them.
+  `/cancel-meeting apply_to:next` on the last meeting is refused (cancel the meeting instead).
 - **Google Calendar:** the event gets the matching rule: `FREQ=DAILY`, `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR` or `FREQ=WEEKLY`. For a
   fixed-offset zone such as `-05:00` (sent to Google as UTC) the weekdays are moved to the UTC days they fall on. The Apps Script
   route needs the **current Code.gs** for daily and weekdays: an older deployed copy saves them as a single event, which the bot
   detects and shows as a calendar error in `/upcoming-meetings` (paste the new Code.gs, deploy a new version, then change the
   meeting again). The Google sign-in route needs nothing.
+  The end goes to Google as `;UNTIL=` in UTC, one second before it (the form in Google's recurring events guide). It is sent
+  apart from the rule (`until`), so a Code.gs from before 2026-12-03 still saves the event, with no end; the bot shows that as a
+  calendar error too (paste the new Code.gs and deploy a new version). Discord stops at the end either way.
 - **Permissions.** Anyone can create. Only the creator, or someone with Manage Server or Administrator, can update or cancel.
 - **Accuracy.** Cloudflare cron runs once a minute, so messages go out within about a minute of their time.
 - **Outages.** A message that is more than 10 minutes late is **skipped**, not sent, so nobody gets a misleading "starts in 5 minutes" an hour after the fact. Failed sends retry with backoff (about 1, 2 and 4 minutes); permanent errors such as missing channel permissions show up as a ⚠️ line in `/upcoming-meetings`. A worker that crashes mid-send is retried after 2 minutes, so the worst case is a duplicate message, never a silent miss.
@@ -80,12 +91,12 @@ When a meeting organizer schedules a meeting, the bot can also create a Google C
 /calendar url:<your Apps Script web app URL>      (once per meeting organizer; plain /calendar shows status with a Disconnect button)
 /add-team team:Design emails:a@gmail.com, b@gmail.com   (commas, semicolons or spaces; creates the team, you own it)
 /remove-team-member team:Design emails:...  (or all:True to delete the whole team), /show-teams
-/new-meeting ... [duration:90min] [team:Design | team:none] [calendar:false] [meet:false] [reuse:false]
+/new-meeting ... [duration:90min] [team:Design | team:none] [calendar: with Meet link | no Meet link | don't add]
 ```
 
 - **Setup.** Each meeting organizer deploys their own copy of `Code.gs` as an Apps Script web app (steps in `GOOGLE_CALENDAR.md`, Part A). The admin runs `npx wrangler secret put BRIDGE_SECRET` and shares the value with each meeting organizer, who stores it as the script property `BOT_SECRET`. Without `BRIDGE_SECRET` the feature is off and nothing else changes.
 - **Who sees what.** The channel only gets the Meet link. Account names, guest counts, email addresses and every error go to the organizer privately. Teams are private to their owner (and Manage Server).
-- **Google Meet** is on by default. Add `meet:false` for an event with no Meet link (guests are still invited). Google can't add or remove a Meet link once the event exists, so the choice can't be changed later on a meeting that is already on the calendar.
+- **Google Meet** is on by default. Pick `calendar:` "Add to Google Calendar, no Meet link" for an event with no Meet link (guests are still invited). Google can't add or remove a Meet link once the event exists, so the choice can't be changed later on a meeting that is already on the calendar.
 - **Duration** uses the same format as `reminder` (a plain number is hours, `min` for minutes): 15 minutes to 2 hours, default 1 hour.
 - **When something fails.** The bot retries (about 1, 2 and 4 minutes), then tells the organizer the exact reason privately and posts only "Calendar sync failed for <name>. The organizer has been told." in the channel. The reason also shows in `/upcoming-meetings`.
 - **Presets** also remember duration, team and the calendar on/off choice. A team is only used if the person scheduling owns it (or has Manage Server); otherwise the meeting is scheduled without guests and the private reply says so. The event always goes on the calendar of whoever runs `schedule`.
