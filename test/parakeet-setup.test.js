@@ -186,11 +186,14 @@ function bashPath(fakeBin, { dropFfmpeg = false } = {}) {
   return [toBashPath(fakeBin), ...dirs].join(':');
 }
 const runFfmpegSetup = (dir, pathVar) => spawnSync('bash', ['-c', `PATH="${pathVar}" exec bash "${FFMPEG_SETUP}" "${dir}"`], { encoding: 'utf8' });
-// The install path can only be tried where ffmpeg is not in a folder that bash itself needs (on Linux it is in /usr/bin).
+// The install path can only be tried where ffmpeg can be hidden while bash and the commands the scripts use stay reachable.
+// On Linux ffmpeg is in /usr/bin with all of them, so there it is skipped; on Windows (Git Bash) ffmpeg has its own folder.
 const ffmpegOnlyElsewhere = hasBash && (() => {
   const dir = tempDir();
   try {
-    return spawnSync('bash', ['-c', `PATH="${bashPath(`${dir}/none`, { dropFfmpeg: true })}" command -v ffmpeg`]).status !== 0;
+    const hidden = bashPath(`${dir}/none`, { dropFfmpeg: true });
+    const needed = ['bash', 'env', 'rm', 'mv', 'cp', 'head', 'chmod'].map((c) => `command -v ${c} >/dev/null`).join(' && ');
+    return spawnSync('bash', ['-c', `PATH="${hidden}"; ${needed} && ! command -v ffmpeg >/dev/null`]).status === 0;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
