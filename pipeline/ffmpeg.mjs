@@ -1,5 +1,6 @@
 // Thin wrappers around ffmpeg / ffprobe. Arguments are always passed as an array (never through a shell).
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 
 export function run(cmd, args) {
   return new Promise((resolve, reject) => {
@@ -13,7 +14,23 @@ export function run(cmd, args) {
   });
 }
 
-export async function ensureFfmpeg() {
+/**
+ * Checks that ffmpeg and ffprobe work. record.yml installs ffmpeg in the background while the meeting is recorded
+ * (scripts/ffmpeg-setup.sh) and sets FFMPEG_SETUP_STATUS to the file that install writes when it is done ("ok" or "failed"):
+ * this first waits for that file, at most FFMPEG_SETUP_WAIT_SEC (default 600). Without FFMPEG_SETUP_STATUS (on your own
+ * computer) nothing is waited for. Either way the check below decides, with its usual clear message.
+ */
+export async function ensureFfmpeg({ env = process.env, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), exists = existsSync, log = () => {} } = {}) {
+  const status = env.FFMPEG_SETUP_STATUS;
+  if (status) {
+    const waitSec = Number(env.FFMPEG_SETUP_WAIT_SEC) > 0 ? Number(env.FFMPEG_SETUP_WAIT_SEC) : 600;
+    let waited = 0;
+    if (!exists(status)) log('waiting for the ffmpeg install to finish');
+    while (!exists(status) && waited < waitSec) {
+      await sleep(1000);
+      waited++;
+    }
+  }
   for (const bin of ['ffmpeg', 'ffprobe']) {
     const r = await run(bin, ['-version']).catch(() => ({ code: 1 }));
     if (r.code !== 0) throw new Error(`${bin} is not installed. Install ffmpeg first (for example: sudo apt-get install -y ffmpeg).`);

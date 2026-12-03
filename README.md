@@ -122,7 +122,7 @@ with what you hear when you play both speakers' files together.
 | `pipeline/summary.mjs`, `prompts.mjs`, `dates.mjs`, `verify.mjs`, `cloudflare.mjs`, `providers.mjs`, `budget.mjs` | The summary: prompts, the Cloudflare (Gemma 4, gpt-oss-120b, Llama 3.3) and Groq clients and their fallback order, the date check, the check against the transcript, the Neuron budget |
 | `pipeline/upload.mjs`, `summary-message.mjs` | Sending the finished transcript to the Worker; the one Discord message that holds the summary and the link |
 | `scripts/transcribe.mjs` | Command line: a folder of `speaker-N-001.ogg` files in, a transcript (and optionally a summary) out |
-| `.github/workflows/record.yml` | The job the Worker starts (or you start by hand): restores the cached Parakeet model, records while Parakeet installs in the background (`scripts/parakeet-setup.sh`), transcribes, posts |
+| `.github/workflows/record.yml` | The job the Worker starts (or you start by hand): restores the cached Parakeet model, records while ffmpeg and Parakeet install in the background (`scripts/ffmpeg-setup.sh`, `scripts/parakeet-setup.sh`), transcribes, posts |
 | `.github/workflows/spike-parakeet.yml`, `scripts/spike/` | Manual measurements: Parakeet's speed on a runner, VAD versus windows, a Cloudflare API probe |
 
 ### Try the transcription on a recording you already have
@@ -209,6 +209,7 @@ It refuses to record if it can neither rename itself nor post the notice.
 | `PARAKEET_BUDGET_MIN` | 120 | Minutes transcription may take before the rest goes to the fallback (5 to 300). Also a repository variable |
 | `PARAKEET_PYTHON`, `PARAKEET_MODEL_DIR`, `PARAKEET_THREADS` | set by the workflow | Python with `onnx-asr` (in the workflow, `scripts/parakeet-python.sh`, which waits for the background install), where the model is cached, ONNX threads (default: all vCPUs) |
 | `PARAKEET_SETUP_DIR`, `PARAKEET_SETUP_WAIT_SEC`, `PARAKEET_STARTUP_TIMEOUT_SEC` | set by the workflow | where the background install puts the venv and its status, how long the wrapper waits for it (default 300 s), how long Parakeet may take to start, the wait included (default 300 s) |
+| `FFMPEG_SETUP_STATUS`, `FFMPEG_SETUP_WAIT_SEC` | set by the workflow | the file the background ffmpeg install writes when it is done, and how long the transcription step waits for it (default 600 s). Not set = no waiting (your own computer) |
 | `SUMMARY_MODEL_ORDER` | `cloudflare-gemma,cloudflare-gpt-oss,groq-gpt-oss` | Which models write the summary, first choice first. A repository variable |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | unset | Secrets for the Cloudflare summary model (the id is 32 hex characters; the token needs Workers AI only) |
 | `READY_TIMEOUT_SEC` | 30 | How long to wait for the voice connection to be ready (5 to 120) |
@@ -316,7 +317,7 @@ them, so a meeting is never delayed (about 50 seconds) or blocked by a test.
 * **Python:** `pipeline/test_parakeet_worker.py` (8 tests of the window splitting and the worker protocol). `npm test` does not
   run it; `test.yml` does on every push, and `record.yml` runs it in the background while it records (a failure there means
   Parakeet is not used and Groq Whisper transcribes; the job's last step shows the install log).
-* **Background install:** `test/parakeet-setup.test.js` runs `scripts/parakeet-setup.sh` and `scripts/parakeet-python.sh` with bash
+* **Background install:** `test/parakeet-setup.test.js` runs `scripts/ffmpeg-setup.sh`, `scripts/parakeet-setup.sh` and `scripts/parakeet-python.sh` with bash
   against a fake Python (waiting, a failed or unfinished install, handing over arguments and input).
 
 Tests that decode audio with ffmpeg (`ogg.test.js` and `pipeline-engines.test.js`) are skipped when ffmpeg is not installed.

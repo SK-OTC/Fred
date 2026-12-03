@@ -25,7 +25,7 @@ export const MIN_SPEECH_FOR_EMPTY_FAILURE = 2;
  */
 export async function runPipeline({ speakers, engine, fallbackEngine = null, workDir, glossary = '', log = () => {}, opts = {}, budgetSec = null, budgetOpts = {}, now = Date.now, glossaryFixer = null }) {
   const o = { noiseDb: -60, minSilence: 1.5, minSpan: 0.4, pad: 0.25, maxSpeech: 240, dryRun: false, ...opts };
-  await ensureFfmpeg();
+  await ensureFfmpeg({ log });
   const prompt = buildPrompt(glossary);
   const fixer = glossaryFixer ?? createGlossaryFixer(glossary);
 

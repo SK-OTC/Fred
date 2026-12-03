@@ -148,7 +148,7 @@ test('record.yml: nothing installs Parakeet in the way of the recorder; it start
   const wait = Number(/PARAKEET_SETUP_WAIT_SEC: "(\d+)"/.exec(yml)[1]);
   const limit = Number(/PARAKEET_STARTUP_TIMEOUT_SEC: "(\d+)"/.exec(yml)[1]);
   assert.ok(limit > wait + 120, `${limit} > ${wait} + 2 min for loading the model`);
-  assert.match(yml.slice(record), /- name: Parakeet install log\n\s+if: always\(\)/);
+  assert.match(yml.slice(record), /- name: Background install logs\n\s+if: always\(\)/);
 });
 
 // The real engine, started the way record.yml starts it (PARAKEET_PYTHON = the wrapper), with the install finishing a little later.
@@ -172,4 +172,92 @@ test('the Parakeet engine started through the wrapper waits for the install, the
     await engine.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------- ffmpeg, installed in the background too (scripts/ffmpeg-setup.sh, waited for in pipeline/ffmpeg.mjs) ----------
+
+const FFMPEG_SETUP = path.join(ROOT, 'scripts', 'ffmpeg-setup.sh').replace(/\\/g, '/');
+const toBashPath = (p) => p.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
+/** PATH for bash: the fake bin first, then the real PATH without any folder that has ffmpeg in it (where that is possible). */
+function bashPath(fakeBin, { dropFfmpeg = false } = {}) {
+  const r = spawnSync('bash', ['-c', 'echo "$PATH"'], { encoding: 'utf8' });
+  let dirs = r.stdout.trim().split(':');
+  if (dropFfmpeg) dirs = dirs.filter((d) => spawnSync('bash', ['-c', `test -x "${d}/ffmpeg" || test -x "${d}/ffmpeg.exe"`]).status !== 0);
+  return [toBashPath(fakeBin), ...dirs].join(':');
+}
+const runFfmpegSetup = (dir, pathVar) => spawnSync('bash', ['-c', `PATH="${pathVar}" exec bash "${FFMPEG_SETUP}" "${dir}"`], { encoding: 'utf8' });
+// The install path can only be tried where ffmpeg is not in a folder that bash itself needs (on Linux it is in /usr/bin).
+const ffmpegOnlyElsewhere = hasBash && (() => {
+  const dir = tempDir();
+  try {
+    return spawnSync('bash', ['-c', `PATH="${bashPath(`${dir}/none`, { dropFfmpeg: true })}" command -v ffmpeg`]).status !== 0;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+const skipInstall = !hasBash ? 'no bash on this machine' : ffmpegOnlyElsewhere ? false : 'ffmpeg is in a folder bash needs, so it cannot be hidden';
+
+test('ffmpeg-setup.sh writes ok straight away when ffmpeg and ffprobe are already there', { skip }, () => {
+  const dir = tempDir();
+  try {
+    mkdirSync(`${dir}/bin`);
+    script(`${dir}/bin/ffmpeg`, 'echo "ffmpeg version test"');
+    script(`${dir}/bin/ffprobe`, 'exit 0');
+    script(`${dir}/bin/sudo`, `echo "sudo $*" >>"${dir}/sudo-calls"; exit 1`);
+    const r = runFfmpegSetup(dir, bashPath(`${dir}/bin`));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(`${dir}/ffmpeg-setup.status`, 'utf8'), 'ok\n');
+    assert.throws(() => readFileSync(`${dir}/sudo-calls`), /ENOENT/, 'nothing installed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ffmpeg-setup.sh installs ffmpeg with apt when it is missing, and writes failed when that fails', { skip: skipInstall }, () => {
+  for (const [works, expected] of [[true, 'ok\n'], [false, 'failed\n']]) {
+    const dir = tempDir();
+    try {
+      mkdirSync(`${dir}/bin`);
+      // a fake sudo: records the apt-get calls; "install" puts ffmpeg and ffprobe in place when `works`
+      script(
+        `${dir}/bin/sudo`,
+        [
+          `echo "$*" >>"${dir}/sudo-calls"`,
+          works
+            ? `if [ "$2" = install ]; then printf '#!/usr/bin/env bash\\necho ffmpeg version test\\n' >"${dir}/bin/ffmpeg"; cp "${dir}/bin/ffmpeg" "${dir}/bin/ffprobe"; chmod +x "${dir}/bin/ffmpeg" "${dir}/bin/ffprobe"; fi; exit 0`
+            : 'exit 100',
+        ].join('\n'),
+      );
+      const r = runFfmpegSetup(dir, bashPath(`${dir}/bin`, { dropFfmpeg: true }));
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(readFileSync(`${dir}/ffmpeg-setup.status`, 'utf8'), expected);
+      assert.equal(readFileSync(`${dir}/sudo-calls`, 'utf8'), works ? 'apt-get update -qq\napt-get install -y -qq ffmpeg\n' : 'apt-get update -qq\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('ensureFfmpeg waits for the background install when FFMPEG_SETUP_STATUS is set, and only then', async () => {
+  const { ensureFfmpeg } = await import('../pipeline/ffmpeg.mjs');
+  const attempt = async (env, readyAfter) => {
+    let sleeps = 0;
+    const logs = [];
+    await ensureFfmpeg({ env, sleep: async () => sleeps++, exists: () => sleeps >= readyAfter, log: (m) => logs.push(m) }).catch(() => {}); // the ffmpeg check itself is not under test
+    return { sleeps, logs };
+  };
+  assert.deepEqual(await attempt({}, 5), { sleeps: 0, logs: [] }, 'on your own computer nothing is waited for');
+  assert.deepEqual(await attempt({ FFMPEG_SETUP_STATUS: '/tmp/x' }, 0), { sleeps: 0, logs: [] }, 'already installed');
+  assert.deepEqual(await attempt({ FFMPEG_SETUP_STATUS: '/tmp/x' }, 3), { sleeps: 3, logs: ['waiting for the ffmpeg install to finish'] });
+  assert.equal((await attempt({ FFMPEG_SETUP_STATUS: '/tmp/x', FFMPEG_SETUP_WAIT_SEC: '4' }, 99)).sleeps, 4, 'gives up after the limit');
+  assert.equal((await attempt({ FFMPEG_SETUP_STATUS: '/tmp/x' }, 9999)).sleeps, 600, 'default limit: 10 minutes');
+});
+
+test('record.yml: ffmpeg is installed in the background, nothing installs it in the way of the recorder, and the pipeline waits for it', () => {
+  const yml = readFileSync(path.join(ROOT, '.github/workflows/record.yml'), 'utf8').replace(/\r\n/g, '\n');
+  const before = yml.slice(0, yml.indexOf('- name: Record, transcribe and post'));
+  assert.match(before, /nohup scripts\/ffmpeg-setup\.sh "\$RUNNER_TEMP" >"\$RUNNER_TEMP\/ffmpeg-setup\.log" 2>&1 &\n/);
+  assert.doesNotMatch(before, /apt-get/, 'no blocking apt-get before the recording');
+  assert.match(yml, /FFMPEG_SETUP_STATUS: \$\{\{ runner\.temp \}\}\/ffmpeg-setup\.status/);
+  assert.match(yml, /cat "\$RUNNER_TEMP\/ffmpeg-setup\.log"/);
 });

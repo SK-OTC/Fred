@@ -42,20 +42,18 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Make sure ffmpeg is installed
+      # ffmpeg and Parakeet (the main transcriber) are only needed once the meeting is over, so they are installed in the
+      # background (scripts/ffmpeg-setup.sh, scripts/parakeet-setup.sh) and the recorder joins the call without waiting for
+      # them (installing ffmpeg once took 8.5 minutes). The processes keep running into the next steps; the runner stops
+      # leftover processes only when the job ends. After the meeting, pipeline/ffmpeg.mjs waits for the ffmpeg install
+      # (FFMPEG_SETUP_STATUS), and Parakeet is started through scripts/parakeet-python.sh, which waits for its install.
+      # If Parakeet's install fails, Groq Whisper is used. If ffmpeg's fails, the meeting is still recorded but cannot be
+      # transcribed: the job says so, and posts the audio to the setup's audio or backup channel if it has one (before,
+      # the job failed before joining and nothing was recorded).
+      - name: Start installing ffmpeg and Parakeet in the background
         run: |
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg
-          fi
-          ffmpeg -version | head -n 1
-      # Parakeet (the main transcriber) is only needed once the meeting is over, so it is installed and checked in the
-      # background (scripts/parakeet-setup.sh) and the recorder joins the call without waiting for it. The process keeps
-      # running into the next steps; the runner stops leftover processes only when the job ends. The recorder starts
-      # Parakeet through scripts/parakeet-python.sh, which waits for the install. If it fails, Groq Whisper is used.
-      - name: Start installing Parakeet in the background
-        run: |
-          chmod +x scripts/parakeet-setup.sh scripts/parakeet-python.sh
+          chmod +x scripts/ffmpeg-setup.sh scripts/parakeet-setup.sh scripts/parakeet-python.sh
+          nohup scripts/ffmpeg-setup.sh "$RUNNER_TEMP" >"$RUNNER_TEMP/ffmpeg-setup.log" 2>&1 &
           nohup scripts/parakeet-setup.sh "$RUNNER_TEMP" >"$RUNNER_TEMP/parakeet-setup.log" 2>&1 &
       # The model (about 660 MB) is downloaded from Hugging Face at run time. The cache key is the hash of
       # pipeline/parakeet-model.json, which pins the exact model revision, so changing the revision refreshes the cache.
@@ -89,9 +87,13 @@ jobs:
           PARAKEET_SETUP_WAIT_SEC: "600"
           PARAKEET_STARTUP_TIMEOUT_SEC: "900"
           PARAKEET_MODEL_DIR: ${{ github.workspace }}/.cache/parakeet-v2-int8
+          FFMPEG_SETUP_STATUS: ${{ runner.temp }}/ffmpeg-setup.status
+          FFMPEG_SETUP_WAIT_SEC: "900"
         run: node recorder/record.mjs
-      # The background install's own output (pip and the Python checks; nothing from the meeting), for when Parakeet was not
-      # used. Shown after the recording so it never delays it.
-      - name: Parakeet install log
+      # The background installs' own output (apt, pip and the Python checks; nothing from the meeting), for when ffmpeg or
+      # Parakeet was missing. Shown after the recording so it never delays it.
+      - name: Background install logs
         if: always()
-        run: cat "$RUNNER_TEMP/parakeet-setup.log" 2>/dev/null || echo "no install log"
+        run: |
+          echo "--- ffmpeg ---"; cat "$RUNNER_TEMP/ffmpeg-setup.log" 2>/dev/null || echo "no install log"
+          echo "--- Parakeet ---"; cat "$RUNNER_TEMP/parakeet-setup.log" 2>/dev/null || echo "no install log"
