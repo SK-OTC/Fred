@@ -16,7 +16,7 @@ on:
         required: false
         default: ""
       max_minutes:
-        description: "Longest meeting in minutes (5 to 240). Empty = 150"
+        description: "Longest meeting in minutes (5 to 240). Empty = 180"
         required: false
         default: ""
 
@@ -31,9 +31,10 @@ concurrency:
 jobs:
   record:
     runs-on: ubuntu-latest
-    # Up to 15 min waiting + 150 min meeting + up to 120 min transcription budget (PARAKEET_BUDGET_MIN) + summary and
-    # upload. GitHub's own limit is 6 hours (360 min), so 345 leaves a 15 minute margin. If the job is cancelled at the
-    # limit the recorder leaves WITHOUT a transcript and the audio on the runner is lost, so keep MAX_MINUTES at 150.
+    # Up to 15 min waiting + 180 min meeting + up to 120 min transcription budget (PARAKEET_BUDGET_MIN) + summary and
+    # upload = about 325 min. GitHub's own limit is 6 hours (360 min). If the job is cancelled at the 345-minute limit
+    # the recorder leaves WITHOUT a transcript and the audio on the runner is lost, so do not raise MAX_MINUTES past
+    # about 200 without lowering PARAKEET_BUDGET_MIN to match.
     timeout-minutes: 345
     steps:
       - uses: actions/checkout@v5
@@ -77,7 +78,7 @@ jobs:
           WORKER_SHARED_SECRET: ${{ secrets.WORKER_SHARED_SECRET }}
           CHANNEL_ID: ${{ inputs.channel_id }}
           SESSION_ID: ${{ inputs.session_id }}
-          MAX_MINUTES: ${{ inputs.max_minutes }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '180' }}
           # Transcription engines. Repository VARIABLES (public in a public repo, so names and numbers only, never secrets).
           # ENGINE_ORDER empty means the default "parakeet,groq"; set "groq,parakeet" to flip. PARAKEET_BUDGET_MIN empty means 120.
           ENGINE_ORDER: ${{ vars.ENGINE_ORDER }}

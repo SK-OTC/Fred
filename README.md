@@ -36,7 +36,7 @@ as you type, showing only channels the person typing can see. Two minutes before
 so it is in the call when the meeting begins. At the start time the outcome is shown under the "starting now" message
 (`🔴 Recording: …` or `⚠️ Not recorded: …`). Each meeting occurrence is recorded at most once. Any other location never records.
 
-**When it stops:** everyone left (after 3 min), 20 min of silence, the time limit (150 min by default), or `/stop-recording`.
+**When it stops:** everyone left (after 3 min), 20 min of silence, the time limit (180 min by default), or `/stop-recording`.
 It waits up to 15 min for the first person.
 
 **Where results go** is set by a recording setup (`/recording setup name:...`):
